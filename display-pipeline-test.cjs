@@ -39,7 +39,7 @@ test('an unfinished streamed fence appends in the code element above its bottom 
 });
 
 test('streamed native snapshots reuse stable blocks and keep complete copying and visible text', async()=>{
-  const env = await open(),{view}=env,row=view.row('deepseek-flash');clearTimeout(row.timer);row.timer=null;row.streaming=true;
+  const env = await open(),{view}=env,row=view.row('deepseek-flash');env.dom.window.clearTimeout(row.timer);row.timer=null;row.streaming=true;
   const batch='Paragraph alpha.\n\n'.repeat(60);let uncached=0;
   for(let index=0;index<100;index++){view.revealDelta(row,batch);uncached+=row.raw.length;await view.render(row);}
   row.entry.raw=row.raw;row.streaming=false;row.version++;await view.render(row);

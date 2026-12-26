@@ -12,7 +12,7 @@ function arxivId(value){
  if(!/^(?:\d{4}\.\d{4,5}|[a-z][a-z0-9.-]*\/\d{7})(?:v[1-9]\d*)?$/i.test(id))throw Error('无效 arXiv 编号');
  return id.replace(/V(?=\d+$)/,'v');
 }
-function overviewEntries(text){const matches=[...text.matchAll(/^####\s+([^|\r\n]+)\|\s*(.*)$/gm)];return matches.map((m,i)=>{const block=text.slice(m.index,matches[i+1]?.index??text.length);return{id:m[1].trim(),title:m[2].trim(),version:block.match(/^<!-- arxiv-version: ([^\r\n ]+v\d+) -->\r?$/m)?.[1]||null,pdfHash:block.match(/^<!-- pdf-sha256: ([a-f0-9]{64}) -->\r?$/mi)?.[1].toLowerCase()||null,authors:(block.match(/^\s*>\s*([^\[\r\n][^\r\n]*)/m)?.[1]||'').trim(),pdf:block.match(/\[\[([^\]|]+\.pdf)(?:\|[^\]]*)?\]\]/)?.[1],index:m.index};});}
+function overviewEntries(text){const matches=[...text.matchAll(/^####\s+([^|\r\n]+)\|\s*(.*)$/gm)];return matches.map((m,i)=>{const block=text.slice(m.index,matches[i+1]?.index??text.length);return{id:m[1].trim(),title:m[2].trim(),version:block.match(/^<!-- arxiv-version: ([^\r\n ]+v\d+) -->\r?$/m)?.[1]||null,pdfHash:block.match(/^<!-- pdf-sha256: ([a-f0-9]{64}) -->\r?$/mi)?.[1].toLowerCase()||null,authors:(block.match(/^\s*>\s*([^[\r\n][^\r\n]*)/m)?.[1]||'').trim(),pdf:block.match(/\[\[([^\]|]+\.pdf)(?:\|[^\]]*)?\]\]/)?.[1],index:m.index};});}
 async function checkedPath(root,file){const base=await fs.realpath(root),real=await fs.realpath(file);const rel=path.relative(base,real);if(rel==='..'||rel.startsWith('..'+path.sep)||path.isAbsolute(rel))throw Error('文件路径超出文献库');return real;}
 async function readLimited(root,file,max=MAX_TEX){const real=await checkedPath(root,file);const h=await fs.open(real,'r');try{const stat=await h.stat();if(!stat.isFile()||stat.size>max)throw Error('文献文件过大或不是普通文件');const buffer=Buffer.alloc(stat.size+1);let bytesRead=0;while(bytesRead<buffer.length){const part=await h.read(buffer,bytesRead,buffer.length-bytesRead,bytesRead);if(!part.bytesRead)break;bytesRead+=part.bytesRead;}if(bytesRead!==stat.size)throw Error('读取时文件发生变化，请重试');return buffer.subarray(0,bytesRead);}finally{await h.close();}}
 function uniqueIndex(entries,keyFor){const index=new Map();for(const entry of entries){const key=keyFor(entry);if(key)index.set(key,index.has(key)?null:entry);}return index;}
@@ -126,7 +126,7 @@ async function persistParsedPdf(root,record,pdf,markdown,signal){
   await lock.close();await fs.unlink(lockPath).catch(()=>{});
  }
 }
-function metadata(html,requested,Parser=globalThis.DOMParser){
+function metadata(html,requested,Parser=typeof DOMParser === 'undefined' ? undefined : DOMParser){
  if(!Parser)throw Error('网页解析器不可用');const doc=new Parser().parseFromString(html,'text/html');
  const meta=name=>doc.querySelector('meta[name="'+name+'"]')?.getAttribute('content')?.trim()||'';
  const base=requested.replace(/v\d+$/,'');let actual;try{actual=arxivId(meta('citation_arxiv_id'));}catch{throw Error('arXiv 网页未提供有效论文编号');}
@@ -170,7 +170,7 @@ async function replaceLibraryText(stage,destination,commitOverview){
   try{
    if(installed)await fs.rename(path.join(destination,fresh[0]),path.join(stage,'.rejected-'+fresh[0]));
    for(const name of moved.reverse())await fs.rename(path.join(stage,'.old-'+name),path.join(destination,name));
-  }catch(rollback){const failure=new Error('恢复旧文本失败，恢复文件保留在 '+stage);failure.keepStage=true;throw failure;}throw error;
+  }catch(rollback){const failure=new Error('恢复旧文本失败，恢复文件保留在 '+stage,{cause:rollback});failure.keepStage=true;throw failure;}throw error;
  }
 }
 async function importArxiv(root,value,signal,notify=()=>{},options={}){
@@ -249,8 +249,18 @@ async function expandMentions(text,root,mineruKey,signal,notify,parseFile,option
   const referenceId=version || (requested && /v\d+$/.test(requested) ? record.id+' (local version unverified)' : record.id);
   if(/\.pdf$/i.test(inputFile)){
    if(typeof options.onFile!=='function')throw Error('PDF 文件引用需要 DeepSeek 文件接口');
-   const raw=await readLimited(root,inputFile,100*1024*1024),hash=createHash('sha256').update(raw).digest('hex');check(signal);
-   body=await options.onFile({name:path.basename(inputFile),size:raw.length,arrayBuffer:async()=>raw.buffer.slice(raw.byteOffset,raw.byteOffset+raw.byteLength)},{id:record.id,version,title:record.title,relativePath:path.relative(root,inputFile),hash});
+   const details={id:record.id,version,title:record.title,relativePath:path.relative(root,inputFile)};
+   const readPdf=()=>readLimited(root,inputFile,100*1024*1024);
+   // During batch preflight retain only file handles, not the bytes of every paper.
+   if(options.deferPdf){
+    const stat=await fs.stat(await checkedPath(root,inputFile));
+    if(!stat.isFile()||stat.size>100*1024*1024)throw Error('文献文件过大或不是普通文件');
+    body=await options.onFile({name:path.basename(inputFile),size:stat.size,arrayBuffer:readPdf},details);
+   }else{
+    const raw=await readPdf();check(signal);
+    details.hash=createHash('sha256').update(raw).digest('hex');
+    body=await options.onFile({name:path.basename(inputFile),size:raw.length,arrayBuffer:async()=>raw.buffer.slice(raw.byteOffset,raw.byteOffset+raw.byteLength)},details);
+   }
    check(signal);material.push('Reference ID: '+referenceId+'\nTitle: '+record.title+'\nSource: '+path.relative(root,inputFile)+'\nFile reference:\n\n'+(body||'The original PDF is attached.'));continue;
   }
   body=(await readLimited(root,inputFile)).toString('utf8');

@@ -28,7 +28,9 @@ For manual installation:
 
 ## Configure
 
-Open the plugin panel from the ribbon or the **Open chat** command. Enter your DeepSeek API key in **Keys and model settings**. Add a MinerU token when using **File to Markdown**. The model name is editable and defaults to `deepseek-flash`. Reasoning effort defaults to low.
+Open the plugin panel from the ribbon or the **Open chat** command. Chat requires a DeepSeek account and API key. DeepSeek bills for API usage, including model tokens, document parsing and speech. **File to Markdown** requires a separate MinerU account and token and uses your MinerU quota. [DeepSeek pricing](https://api-docs.deepseek.com/quick_start/pricing/) · [MinerU API](https://mineru.net/apiManage/docs)
+
+Enter your keys in **Keys and model settings**. The model name is editable and defaults to `deepseek-flash`. Reasoning effort defaults to low.
 
 Model changes take effect on the next request. The plugin reads the model's context window, output limit, and reasoning levels when available. Use DeepSeek Flash for image and file questions.
 
@@ -36,11 +38,19 @@ The context meter uses 1,000,000 tokens as its display baseline. Multi-step web 
 
 Paste an HTTP or HTTPS link, use `@[https://example.com/page]`, or ask the model to search. **Search / Fetch** is enabled by default and can be switched for the next message. Source links appear below the reply. Flash chat uses DeepSeek's built-in web tools. DeepSeek charges for the model tokens used during the search and reply. Turns using Notebook tools or a model such as DeepSeek Pro use the standalone Search and Fetch APIs, which carry a fee per successful request. [DeepSeek pricing](https://api-docs.deepseek.com/quick_start/pricing/)
 
+For a diagram or photo, expand **Retrieved pages** and choose **Original image** when a result includes a public image link. Flash can search using an attached image. With Notebook tools or Pro, describe the image you want or provide a public image URL for reverse search. The source list displays links without loading thumbnails. [DeepSeek image search](https://api-docs.deepseek.com/guides/search/)
+
 ## Images, files, and voice
 
 Attachments wait locally until you press **Send**. Images and documents are uploaded to DeepSeek and referenced in the conversation by file ID. PDF, Word, and PowerPoint documents use rich-layout parsing, which includes text and detected figures. Figure detection can miss images, so attach a figure separately when you need it examined. Chat uploads stay separate from the local paper library. [DeepSeek file parsing](https://api-docs.deepseek.com/guides/document_parsing/)
 
-Uploaded files expire after 30 days. The conversation stores file IDs, names, hashes, and expiration metadata. Reattach the original if a chat attachment expires or becomes unavailable. For a Notebook image, the plugin can upload it again automatically when the same output is still available in the connected notebook and Notebook feedback is enabled. Changing DeepSeek accounts can also make earlier files unavailable. Uploaded file bytes and Base64 data are excluded from local conversation archives.
+DeepSeek allows up to 20 parsed document references per request, including earlier messages still in context. Repeated references count separately. The combined parsed text limit is 8 MiB. DeepSeek checks the text size after parsing. [Document limits](https://api-docs.deepseek.com/guides/document_parsing/)
+
+Image files are limited to 64 MiB each, 600 images and 200 MiB per request. The longest side can be up to 8,192 pixels, or 4,096 pixels when the request includes 15 or more images. The plugin checks known sizes, including Notebook plots and images still in context. DeepSeek checks figures extracted from documents and any dimensions missing from older conversations. [Image limits](https://api-docs.deepseek.com/guides/vision/)
+
+Uploaded files expire after 30 days. Changing DeepSeek accounts can also make earlier files unavailable. When sending or compressing context, you can reattach the listed originals or remove the unavailable references from future requests, then retry. Earlier messages and replies stay in the archive. With Notebook feedback enabled, the plugin can upload a matching image again from the connected notebook.
+
+The conversation stores file IDs, names, hashes, and expiration metadata. Uploaded file bytes and Base64 data are excluded from local conversation archives.
 
 Click the microphone to record, then click it again to transcribe into the message box. You can edit the text before sending. Recording stops after 120 seconds. The read-aloud button on a reply plays its text, and clicking it again stops playback. Recordings and synthesized audio are held in memory only. [DeepSeek speech input](https://api-docs.deepseek.com/guides/asr/), [DeepSeek speech output](https://api-docs.deepseek.com/guides/tts/)
 
@@ -106,7 +116,7 @@ To cite a particular arXiv revision, include its version suffix, such as `v1`. I
 
 ## Data and network access
 
-- API keys and machine-specific paths are encrypted with the current OS user's secure storage and kept outside the vault. They are not written to the shared `.obsidian` configuration.
+- API keys and machine-specific paths are encrypted with the current OS user's secure storage and kept outside the vault. They are not written to the shared `.obsidian` configuration. On Windows, the plugin runs PowerShell at startup to restrict access to the local key directory to the current user.
 - Conversation text, thinking, hidden references, original tool interactions, and restorable Notebook tasks (including cell source and filtered text outputs) are stored as **plain JSON** in `<vault>/.obsidian/plugins/simple-deepseek/conversations/` and travel with vault sync. Clearing a conversation moves its file to the system trash; restore the file and reload the plugin to recover it.
 - Shared settings, conversation names, and a lightweight conversation index are saved in `data.json`. Only the current conversation is restored at startup; other histories load when selected. Renaming a conversation keeps its JSON filename.
 - If a conversation file has changed externally before a save, the current conversation is saved as a separate local copy. The external file is preserved; this check applies to changes already present on this computer.

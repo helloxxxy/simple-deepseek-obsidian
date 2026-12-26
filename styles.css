@@ -14,6 +14,10 @@
 .simple-deepseek details .sd-hint { margin:8px 0; }
 .simple-deepseek .sd-hint,.simple-deepseek .sd-status { font-size:var(--font-ui-smaller); color:var(--text-muted); overflow-wrap:anywhere; }
 .simple-deepseek .sd-status { max-height:4.5em; overflow:auto; line-height:1.5; }
+.simple-deepseek .sd-file-recovery { display:grid; gap:6px; padding:8px; min-height:0; max-height:32%; overflow:auto; border:1px solid var(--background-modifier-border); border-radius:var(--radius-s); font-size:var(--font-ui-small); }
+.simple-deepseek .sd-file-recovery-list { min-height:2em; max-height:8em; overflow:auto; }
+.simple-deepseek .sd-file-recovery-list label { display:flex; align-items:center; gap:6px; padding:3px 0; overflow-wrap:anywhere; cursor:pointer; }
+.simple-deepseek .sd-file-recovery-list .sd-image-name { white-space:normal; overflow:visible; }
 .simple-deepseek .sd-history { display:flex; align-items:center; gap:4px; flex-shrink:0; min-width:0; }
 .simple-deepseek .sd-history select { flex:1 1 86px; min-width:40px; width:0; text-overflow:ellipsis; }
 .simple-deepseek .sd-conversation-name-input { flex:1 1 86px; min-width:40px; width:0; }
@@ -96,6 +100,7 @@
 .simple-deepseek .sd-stream-tail:empty,.simple-deepseek .sd-status:empty { display:none; }
 
 .simple-deepseek .sd-thinking { margin-top:8px; }
+.simple-deepseek .sd-thinking-chunk { white-space:pre-wrap; overflow-wrap:anywhere; margin:0; }
 .simple-deepseek .sd-thinking-body { white-space:pre-wrap; overflow-wrap:anywhere; color:var(--text-muted); font-size:var(--font-ui-small); line-height:1.65; padding:8px 0 2px; }
 .simple-deepseek .sd-body,.simple-deepseek .sd-thinking-body,.simple-deepseek .sd-sources-body { box-sizing:border-box; display:flow-root; }
 .simple-deepseek .sd-sources { margin-top:8px; }

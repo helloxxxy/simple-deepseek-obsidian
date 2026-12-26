@@ -1,18 +1,20 @@
 const { Plugin, ItemView, Notice, MarkdownRenderer, Component, setIcon, requestUrl } = require('obsidian');
 const { shell, clipboard } = require('electron');
 const { chat, listModels, parseFile, check, abortableTask } = require('./core');
-const {ACCEPT, acceptsChatFile, prepareFile, contentWithFiles, attachmentMetadata} = require('./chat-files');
-const {fileIds, validateFiles} = require('./deepseek-files');
+const {ACCEPT, acceptsChatFile, prepareFile, contentWithFiles, attachmentMetadata, preflightDocuments, assertDocumentLimit, preflightImages, assertImageLimit} = require('./chat-files');
+const {notebookFigureFiles} = require('./notebook-images');
+const {fileIds, nextFileChecks} = require('./deepseek-files');
 const {SpeechControls} = require('./speech');
 const { ImageStore } = require('./images');
 const { imageReference } = require('./image-context');
 const { stripImageDataUris } = require('./text-safety');
 const { ThinkingView } = require('./thinking-view');
-const { SourceList } = require('./source-list');
+const { SourceList, sourceCollector, originalImages, imageLabel } = require('./source-list');
 const { NotebookPatchView } = require('./notebook-patch-view');
 const { MarkdownBlockCache, findTextRange } = require('./message-renderer');
 const { ModelCatalog, assertReasoningEffort, isFlashModel, assertFileModel } = require('./models');
-const { validMessage, copyMessage, sameMessage, entryMessages, repairOpenTools, rebuildEntryMessages } = require('./history');
+const { validMessage, copyMessage, sameMessage, entryMessages, repairOpenTools, rebuildEntryMessages, detachAttachments } = require('./history');
+const { showFileRecovery, resolveFileReferences } = require('./attachment-recovery');
 const { WebReferences, extractWebMentions, referenceMarker, hasOriginal, publicWebUrl } = require('./web');
 const { runToolTurn, turnTools, toolSchemaMetadata, addUsage, TOOL_PROTOCOL_MESSAGES } = require('./tool-turn');
 const { buildSystemPrompt } = require('./prompts');
@@ -20,13 +22,13 @@ const { TurnContext, notebookConnected } = require('./turn-context');
 const { requestTimeContext } = require('./request-context');
 const { normalizeMath } = require('./markdown');
 const { annotateMath, selectionInside, copySelection, backtickFence } = require('./selection-copy');
-const { estimateText, estimateMessages, contextTokens, requestInputTokens, rememberUsage, contextReserve, outputBudget, compactContext, formatUsage, recordCacheUsage, sessionStats } = require('./context');
+const { estimateText, estimateMessages, requestInputTokens, rememberUsage, contextReserve, outputBudget, compactContext, formatUsage, recordCacheUsage, sessionStats } = require('./context');
 const { TextPacer } = require('./pacing');
 const { createKeyStore } = require('./secrets');
 const { createConversationStore, prepareConversationRecord, validId: validConversationId } = require('./conversations');
 const { DEFAULT_LIBRARY, arxivId, scanLibrary, findRecord, searchRecords, expandMentions, deduplicateMentions } = require('./library');
 const { outline, headingAt, mergeRanges, withOutlineContext } = require('./outline');
-const { safeNotebook, notebookSnapshot, notebookDelta, notebookContext, notebookCurrentHash, notebookHash, figureFile, parsePatch, describePatch, NotebookEditBuffer, requestUrlFetch, JupyterRtcClient } = require('./notebook');
+const { safeNotebook, appliedNotebookSnapshot, notebookDelta, notebookContext, notebookCurrentHash, notebookHash, parsePatch, describePatch, NotebookEditBuffer, requestUrlFetch, JupyterRtcClient } = require('./notebook');
 const { rebaseNotebookPatch } = require('./notebook-merge');
 const { startLocalJupyter, stopLocalJupyter } = require('./jupyter-local');
 const { clipboardAttachments, materializeClipboardAttachment } = require('./clipboard');
@@ -45,6 +47,41 @@ function imageMetadata(value) {
   if (!value || typeof value.id !== 'string' || !/^image-[a-f0-9]{64}$/.test(value.id) || typeof value.name !== 'string') return null;
   return Object.fromEntries(['id','name','mime','width','height','size'].filter(field => typeof value[field] === (['width','height','size'].includes(field) ? 'number' : 'string')).map(field => [field,value[field]]));
 }
+function draftAttachments(entry) {
+  const files = (entry.files || []).filter(file => !file.notebookFigure);
+  // Older archives recorded the generated reference block, but not its origin
+  // on the file. Keep ambiguous same-name attachments available for review.
+  if (!entry.references) return files.filter(file => !file.libraryReference);
+  const names = new Set();
+  for (const block of entry.references.split('\n\n---\n\n')) {
+    const match = /^Reference ID: [^\n]+\nTitle: [^\n]*\nSource: [^\n]+\.pdf\nFile reference:\n\nFile: ([^\n]+)$/i.exec(block);
+    if (match) names.add(match[1]);
+  }
+  return files.filter(file => {
+    if (typeof file.libraryReference === 'boolean') return !file.libraryReference;
+    return !names.has(file.name) || files.some(other => other !== file && other.name === file.name);
+  });
+}
+function incompleteEditBatch(messages = []) {
+  // Older conversations may contain a finalized patch from the first sibling
+  // and a failed edit receipt from a later sibling in the same response.
+  for (let i=messages.length-1;i>=0;i--) {
+    const edits = messages[i].tool_calls?.filter(call => call.function.name === 'stage_notebook_edits');
+    if (!edits?.length) continue;
+    if (edits.length === 1) return false;
+    const pending = new Set(edits.map(call => call.id));
+    for (let j=i+1; j<messages.length && messages[j].role === 'tool'; j++) {
+      const result = messages[j];
+      if (!pending.delete(result.tool_call_id)) continue;
+      try {
+        const receipt = JSON.parse(result.content);
+        if (receipt.error && !receipt.staged) return true;
+      } catch { return true; }
+    }
+    return pending.size > 0;
+  }
+  return false;
+}
 function restoreSession(value) {
   if (!value || !Array.isArray(value.messages) || !Array.isArray(value.entries)
     || !value.messages.every(validMessage)
@@ -54,6 +91,7 @@ function restoreSession(value) {
   session.entries = value.entries.map(e => ({ label: e.label, raw: e.raw, ...(typeof e.contextText === 'string' ? { contextText: e.contextText } : {}), ...(typeof e.references === 'string' ? { references: e.references } : {}), ...(typeof e.thinking === 'string' ? { thinking: e.thinking } : {}), ...(typeof e.usageText === 'string' ? { usageText: e.usageText } : {}), ...(e.usage && typeof e.usage === 'object' && !Array.isArray(e.usage) ? { usage: e.usage } : {}), ...(Number.isFinite(e.durationMs) && e.durationMs > 0 ? { durationMs: e.durationMs } : {}), ...(e.notebookEvent ? { notebookEvent: true } : {}), ...(e.notebookAttached ? { notebookAttached: true } : {}) }));
   value.entries.forEach((entry,index) => {
     const restored = session.entries[index];
+    if (entry.notebookEvent && entry.notebookSkipPendingDelta === true) restored.notebookSkipPendingDelta = true;
     for (const field of ['replyId','sourceReplyId','notebookTaskId']) if (typeof entry[field] === 'string') restored[field] = entry[field];
     if (Array.isArray(entry.modelMessages) && entry.modelMessages.every(validMessage)) restored.modelMessages = entry.modelMessages.map(copyMessage);
     if (Array.isArray(entry.failedRequests)) restored.failedRequests = entry.failedRequests;
@@ -61,8 +99,15 @@ function restoreSession(value) {
     if (Array.isArray(entry.files)) restored.files = entry.files.filter(file => file && typeof file.id === 'string' && typeof file.name === 'string').map(attachmentMetadata);
     if (Array.isArray(entry.images)) restored.images = entry.images.map(imageMetadata).filter(Boolean);
     if (entry.imageAnalysis && typeof entry.imageAnalysis.question === 'string') restored.imageAnalysis = {question:entry.imageAnalysis.question,model:'deepseek-flash',cached:!!entry.imageAnalysis.cached};
-    if (entry.notebookPatch) { try { restored.notebookPatch = parsePatch(entry.notebookPatch); } catch {} }
+    if (entry.notebookPatch) {
+      try { restored.notebookPatch = parsePatch(entry.notebookPatch); }
+      catch { restored.notebookEditsIncomplete = true; }
+    }
     if (entry.notebookApplied) restored.notebookApplied = true;
+    if (!entry.notebookApplied && (entry.notebookEditsIncomplete || (entry.notebookPatch && incompleteEditBatch(restored.modelMessages)))) {
+      restored.notebookEditsIncomplete = true;
+      if (Array.isArray(entry.missingEditCells)) restored.missingEditCells = entry.missingEditCells.filter(id => typeof id === 'string');
+    }
     if (entry.notebookUnverified) restored.notebookUnverified = true;
     if (entry.notebookTaskInvalidated) restored.notebookTaskInvalidated = true;
     if (Number.isSafeInteger(entry.notebookTaskRevision) && entry.notebookTaskRevision >= 0) restored.notebookTaskRevision = entry.notebookTaskRevision;
@@ -73,6 +118,7 @@ function restoreSession(value) {
     if (entry.requestCapabilities && typeof entry.requestCapabilities.webEnabled === 'boolean' && Array.isArray(entry.requestCapabilities.tools) && entry.requestCapabilities.tools.every(name => typeof name === 'string')) restored.requestCapabilities = {webEnabled:entry.requestCapabilities.webEnabled,tools:[...entry.requestCapabilities.tools]};
   });
   if (Array.isArray(value.files)) session.files = value.files.filter(file => file && typeof file.id === 'string' && typeof file.name === 'string' && typeof file.hash === 'string').map(attachmentMetadata);
+  if (Array.isArray(value.detachedFileIds)) session.detachedFileIds = value.detachedFileIds.filter(id => typeof id === 'string' && /^file-[\w-]+$/.test(id));
   const valid = n => Number.isFinite(n) && n >= 0;
   if (valid(value.meter?.tokens) && Number.isInteger(value.meter?.count) && value.meter.count >= 0 && value.meter.count <= session.messages.length) session.meter = { tokens: value.meter.tokens, count: value.meter.count, estimated: !!value.meter.estimated, ...(typeof value.meter.model === 'string' ? { model: value.meter.model } : {}), ...(typeof value.meter.systemPrompt === 'string' ? { systemPrompt: value.meter.systemPrompt } : {}), ...(typeof value.meter.includeReasoning === 'boolean' ? {includeReasoning:value.meter.includeReasoning} : {}) };
   if (session.meter && Number.isSafeInteger(value.meter.schemaTokens) && value.meter.schemaTokens >= 0 && typeof value.meter.schemaHash === 'string' && (value.meter.schemaTokens === 0 ? value.meter.schemaHash === '' : /^[0-9a-f]{64}$/.test(value.meter.schemaHash))) Object.assign(session.meter,{schemaTokens:value.meter.schemaTokens,schemaHash:value.meter.schemaHash});
@@ -89,9 +135,10 @@ function restoreSession(value) {
         if (buffer.taskId !== id || !state) continue;
         session.notebookTasks[id] = {state,identity:envelope.identity,...(envelope.discarded ? {discarded:true} : {}),...(envelope.invalidated ? {invalidated:true} : {}),...(typeof envelope.sourceReplyId === 'string' ? {sourceReplyId:envelope.sourceReplyId} : {})};
         if (id === value.activeNotebookTaskId && !buffer.done && !envelope.discarded && !envelope.invalidated) session.activeNotebookTaskId = id;
-      } catch {}
+      } catch { continue; }
     }
   }
+  excludeUnsentNotebookEdits(session);
   const recovered = repairOpenTools(session.messages);
   if (recovered.length) {
     session.meter = null;
@@ -101,6 +148,28 @@ function restoreSession(value) {
   }
   return session;
 }
+function excludeUnsentNotebookEdits(session) {
+  // Old apply events queued a live delta ahead of the receipt. Keep it in the
+  // original event, but don't submit a pending delta during an unrelated turn.
+  let end = session.messages.length;
+  for (let index = session.entries.length - 1; index >= 0 && end; index--) {
+    const event = session.entries[index];
+    if (event.label === '你') break;
+    const messages = event.modelMessages;
+    if (!event.notebookEvent || !messages?.length) continue;
+    const receipt = messages.at(-1);
+    if (receipt.role !== 'user' || typeof receipt.content !== 'string' || !receipt.content.startsWith('[Notebook edits applied]\n') || !sameMessage(receipt,session.messages[end-1])) break;
+    end--;
+    if (!end || messages.length !== 2 || event.notebookSkipPendingDelta) continue;
+    const delta = messages[0];
+    if (delta.role !== 'user' || typeof delta.content !== 'string' || !delta.content.startsWith('\n\n[Notebook delta') ||
+        !delta.content.includes('\n\n[Notebook live state before applying edits]\n') || !sameMessage(delta,session.messages[end-1])) continue;
+    event.notebookSkipPendingDelta = true;
+    session.messages.splice(--end,1);
+    session.meter = null;
+    delete session.notebookSnapshot;
+  }
+}
 function sessionTitle(session) {
   const entry = session.entries.find(item => item.label === '你' && item.raw.trim()) || session.entries.find(item => item.raw.trim());
   const text = entry?.raw.trim().replace(/\s+/g, ' ') || '';
@@ -109,13 +178,19 @@ function sessionTitle(session) {
 const conversationId = () => `conversation-${Date.now().toString(36)}-${Math.random().toString(36).slice(2,10)}`;
 function messageMarkdown(entry, language = 'zh', includeSources = true, includeNotebookPatch = true) {
   let text = entry.toolProtocolError ? translate(TOOL_PROTOCOL_MESSAGES[entry.toolProtocolError], language) : entry.displayText ?? entry.raw;
-  if (includeNotebookPatch && entry.notebookPatch) {
+  if (includeNotebookPatch && entry.notebookPatch && !entry.notebookEditsIncomplete) {
     const json = JSON.stringify(entry.notebookPatch,null,2), fence = backtickFence(json);
     text += `\n\n${fence}notebook-patch\n${json}\n${fence}`;
   }
   if (includeSources && entry.sources?.length) {
-    const escape = value => value.replace(/[\r\n]/g,' ').replace(/[\\\[\]<>`!*_{}]/g,'\\$&');
-    const links = entry.sources.flatMap(source => { try { const url = publicWebUrl(source.url); return [`[${escape(source.title || url)}](<${url.replace(/>/g,'%3E')}>)`]; } catch { return []; } });
+    const escape = value => value.replace(/[\r\n]/g,' ').replace(/[\\[\]<>`!*_{}]/g,'\\$&');
+    const links = entry.sources.flatMap(source => {
+      let url;
+      try { url = publicWebUrl(source.url); } catch { return []; }
+      const imageUrls = originalImages(source);
+      const link = (caption,href) => '['+escape(caption)+'](<'+href.replace(/>/g,'%3E')+'>)';
+      return [link(source.title || url,url),...imageUrls.map((href,i) => link(imageLabel(language,i,imageUrls.length),href))];
+    });
     if (links.length) text += '\n\n'+translate('已检索网页',language)+': '+links.join(' · ');
   }
   return text;
@@ -180,6 +255,7 @@ class ChatView extends ItemView {
   }
   async onOpen() {
     this.closed = false;
+    this.closePromise = null;
     this.textOrigins = new WeakMap(); this.attributeOrigins = new WeakMap();
     const root = this.contentEl; root.empty(); root.addClass('simple-deepseek');
     this.windowFocusListener = () => {
@@ -563,11 +639,13 @@ class ChatView extends ItemView {
       if (this.notebookShutdown) await this.notebookShutdown;
       if (cancelled()) return;
       local = await startLocalJupyter({ executablePath: this.plugin.jupyterExecutablePath, notebookFilePath: this.plugin.notebookFilePath, previous: { root: this.plugin.jupyterRoot, baseUrl: this.plugin.jupyterUrl, token: this.plugin.jupyterToken }, signal: connectController.signal });
-      if (cancelled()) { await stopLocalJupyter(local); return; }
+      if (cancelled()) { if (local.child) await stopLocalJupyter(local); return; }
       this.localJupyter = local;
       this.plugin.jupyterUrl = local.baseUrl; this.plugin.jupyterToken = local.token; this.plugin.jupyterRoot = local.root; this.plugin.notebookPath = local.name;
       await this.plugin.saveKeys(false);
-      if (cancelled()) { await stopLocalJupyter(local); return; }
+      // From the moment the view owns the server, disconnectNotebook handles
+      // cancellation, including during a settings write or a late RTC handshake.
+      if (cancelled()) return;
       client = new JupyterRtcClient({ baseUrl: this.plugin.jupyterUrl, token: this.plugin.jupyterToken, notebookPath: this.plugin.notebookPath, fetchImpl: requestUrlFetch(requestUrl), onStatus: (status,error) => {
         if (cancelled() || this.notebookClient !== client) return;
         if (status === 'disconnected') { void this.disconnectNotebook(); if (error) this.setNotebookStatus('disconnected',error.message); }
@@ -575,7 +653,7 @@ class ChatView extends ItemView {
       } });
       this.notebookClient = client;
       const notebook = await client.connect();
-      if (cancelled() || this.notebookClient !== client) { client.close(); await stopLocalJupyter(local); return; }
+      if (cancelled() || this.notebookClient !== client) return;
       this.notebookSnapshot = this.session.notebookSnapshot || null; this.notebookLatest = notebook;
       this.reconcileNotebookSnapshot(); this.refreshNotebookDeltaLabel();
       this.stopNotebookChanges = client.onChange(value => {
@@ -588,16 +666,18 @@ class ChatView extends ItemView {
       this.logNotebookEvent('已连接 Jupyter RTC', `Notebook：${this.plugin.notebookPath}\n哈希：${notebookHash(notebook)}`);
       try { await shell.openExternal(local.browserUrl); } catch { this.notice('Notebook 已连接，但默认浏览器打开失败'); }
     } catch (error) {
-      if (client && this.notebookClient === client) { client.close(); this.notebookClient = null; }
-      if (this.localJupyter === local) this.localJupyter = null;
-      await stopLocalJupyter(local);
+      if (client && this.notebookClient === client) { this.notebookClient = null; client.close(); }
+      if (local && this.localJupyter === local) {
+        this.localJupyter = null;
+        if (local.child) await stopLocalJupyter(local);
+      }
       if (!cancelled()) { this.notebookConnect.disabled = false; this.setNotebookStatus('disconnected', error.message || 'RTC 连接失败'); }
     } finally { if (this.notebookConnectController === connectController) this.notebookConnectController = null; }
   }
   disconnectNotebook() {
     this.notebookAttempt = (this.notebookAttempt || 0) + 1;
     this.notebookConnectController?.abort(); this.notebookConnectController = null;
-    clearTimeout(this.notebookPreviewTimer); this.notebookPreviewTimer = null;
+    window.clearTimeout(this.notebookPreviewTimer); this.notebookPreviewTimer = null;
     this.stopNotebookChanges?.(); this.stopNotebookChanges = null; this.notebookClient?.close(); this.notebookClient = null; this.notebookLatest = null;
     this.notebookOperationToken = null;
     for (const button of [this.runCellButton,this.runAllButton,this.resultButton]) if (button) button.disabled = !!this.conversationTransition;
@@ -702,10 +782,10 @@ class ChatView extends ItemView {
   scheduleNotebookPreview(notebook) {
     if (this.closed || !this.notebookClient) return;
     this.notebookLatest = notebook;
-    clearTimeout(this.notebookPreviewTimer); this.notebookPreviewTimer = null;
+    window.clearTimeout(this.notebookPreviewTimer); this.notebookPreviewTimer = null;
     if (this.closed || !this.notebookPreviewBody) return;
     if (!this.notebookPreview.open) { this.renderNotebookPreview(notebook); return; }
-    this.notebookPreviewTimer = setTimeout(() => { this.notebookPreviewTimer = null; if (!this.closed && this.notebookClient) this.renderNotebookPreview(this.notebookLatest); }, 100);
+    this.notebookPreviewTimer = window.setTimeout(() => { this.notebookPreviewTimer = null; if (!this.closed && this.notebookClient) this.renderNotebookPreview(this.notebookLatest); }, 100);
   }
   resetNotebookDelta() {
     this.notebookSnapshot = null;
@@ -723,8 +803,18 @@ class ChatView extends ItemView {
       const marker = content.lastIndexOf('[Notebook delta');
       try {
         if (marker >= 0) { const delta = JSON.parse(content.slice(marker).split('\n')[1]); if (delta.previousHash === null || known.has(delta.previousHash)) { known.add(delta.currentHash); lastFigureHash=delta.figureHash; } }
-        if (typeof message.content === 'string' && message.content.startsWith('[Notebook edits applied]\n')) { const receipt = JSON.parse(message.content.split('\n')[1]); if (known.has(receipt.baseHash)) known.add(receipt.currentHash); }
-      } catch {}
+        if (content.startsWith('[Notebook edits applied]\n')) {
+          const receipt = JSON.parse(content.split('\n')[1]);
+          if (receipt.verified === false) continue;
+          const baseline = receipt.contextBaseline;
+          if (baseline) {
+            if (known.has(baseline.previousHash) && lastFigureHash === baseline.previousFigureHash) {
+              known.add(baseline.currentHash);
+              lastFigureHash = baseline.figureHash;
+            }
+          } else if (known.has(receipt.baseHash)) known.add(receipt.currentHash);
+        }
+      } catch { continue; }
     }
     if (!known.has(this.notebookSnapshot.hash) || lastFigureHash !== this.notebookSnapshot.figureHash) this.resetNotebookDelta();
   }
@@ -741,8 +831,8 @@ class ChatView extends ItemView {
     } catch { this.notebookAttachLabel.textContent = ''; }
   }
   renderNotebookPreview(notebook) {
-    if (!this.notebookPreviewBody || this.closed) return;
-    clearTimeout(this.notebookPreviewTimer); this.notebookPreviewTimer = null;
+    if (!this.notebookPreviewBody || (this.closed && notebook)) return;
+    window.clearTimeout(this.notebookPreviewTimer); this.notebookPreviewTimer = null;
     this.notebookLatest = notebook;
     const count = Array.isArray(notebook?.cells) ? notebook.cells.length : 0, title = `Notebook · ${count} 个单元格`;
     if (this.notebookPreviewTitle.textContent !== translate(title, this.plugin.uiLanguage)) { this.notebookPreviewTitle.textContent = title; this.localizeTree(this.notebookPreviewTitle); }
@@ -750,7 +840,7 @@ class ChatView extends ItemView {
     if (notebook && selectionInside(this.notebookPreviewBody)) { this.notebookPreviewSelectionDeferred = true; return; }
     this.notebookPreviewSelectionDeferred = false;
     if (!notebook || !this.notebookPreview.open) {
-      clearTimeout(this.notebookPreviewTimer); this.notebookPreviewTimer = null;
+      window.clearTimeout(this.notebookPreviewTimer); this.notebookPreviewTimer = null;
       for (const [key,state] of states) {
         if (state.item.open) openIds.add(key); else openIds.delete(key);
         state.item.removeEventListener('toggle', state.onToggle);
@@ -832,7 +922,8 @@ class ChatView extends ItemView {
     catch (error) { if (operation.current()) this.setNotebookStatus(error.message?.includes('变化') ? 'conflict' : 'connected', error.message || 'Notebook 操作失败'); }
     finally {
       if (operation.current()) {
-        try { this.scheduleNotebookPreview(operation.client.read()); } catch {}
+        try { this.scheduleNotebookPreview(operation.client.read()); }
+        catch { /* A disconnected client can no longer refresh its preview. */ }
         for (const button of [this.runCellButton, this.runAllButton, this.resultButton]) button.disabled = !!this.conversationTransition;
         if (restoreComposerFocus) this.restoreComposerFocus(origin);
       }
@@ -927,10 +1018,19 @@ class ChatView extends ItemView {
   refreshPatchActions() {
     for (const button of this.feed?.querySelectorAll('.sd-notebook-apply') || []) button.disabled = !!(this.controller || this.clearing || this.applyingNotebookPatch || this.conversationTransition || this.notebookOperationToken || button.closest('.sd-message')?.__sdState?.entry.notebookApplied);
   }
-  canApplyNotebookPatch(state) { return !this.isBusy() && !state.disposed && this.session.entries.includes(state.entry) && !state.entry.notebookApplied; }
+  canApplyNotebookPatch(state) { return !this.isBusy() && !state.disposed && this.session.entries.includes(state.entry) && !state.entry.notebookApplied && !state.entry.notebookEditsIncomplete; }
   addPatchAction(state) {
     if (this.closed || state.disposed || typeof parsePatch !== 'function' || state.patchButton || (state.streaming && !state.entry.notebookPatch) || state.entry.label === '你' || state.entry.notebookEvent || state.entry.label.startsWith('MinerU · ')) return;
     if (!state.entry.notebookApplied && (state.entry.notebookTaskInvalidated || this.session.notebookTasks?.[state.entry.notebookTaskId]?.invalidated)) { this.addNotebookRegenerateAction(state); return; }
+    if (state.entry.notebookEditsIncomplete) {
+      if (state.streaming || state.incompleteNotice) return;
+      state.incompleteNotice = state.element.createDiv({cls:'sd-hint',text:'部分 Notebook 修改未能暂存，请继续生成或重新生成。'});
+      state.usageEl.before(state.incompleteNotice);
+      const task = this.notebookTask(state.entry.notebookTaskId);
+      if (!task || task.done) this.addNotebookRegenerateAction(state);
+      return;
+    }
+    if (state.entry.notebookTaskId && !state.entry.notebookPatch) return;
     const index = this.session.entries.indexOf(state.entry);
     let fallbackHash = '';
     for (let i = index - 1; i >= 0; i--) if (this.session.entries[i].label === '你') {
@@ -964,8 +1064,8 @@ class ChatView extends ItemView {
       try { prepared = this.prepareNotebookPatch(state,patch,before); }
       catch (error) { this.addNotebookRegenerateAction(state); throw error; }
       if (JSON.stringify(prepared.patch.operations) !== JSON.stringify(preview.patch.operations)) throw Error('确认期间 Notebook 又发生变化，请重新检查修改');
-      const manual = notebookDelta(before,this.notebookSnapshot), updates = [];
-      if (manual.changed.length || manual.removed.length) updates.push({role:'user',content:notebookContext(manual)+'\n\n[Notebook live state before applying edits]\nThese live edits must be preserved; the following receipt describes only the applied AI operations.'});
+      const previous = this.notebookSnapshot;
+      const projected = appliedNotebookSnapshot(previous,before,prepared.patch,this.notebookTask(state.entry.notebookTaskId));
       let notebook, unverified = false;
       try { notebook = await operation.client.applyPatch(prepared.patch); }
       catch (error) { if (!error.applied) throw error; notebook = error.notebook; unverified = true; }
@@ -973,14 +1073,18 @@ class ChatView extends ItemView {
       if (operation.current()) this.notebookLatest = notebook;
       button.disabled = true; button.textContent = unverified ? '已提交，未确认同步' : '已同步'; state.entry.notebookApplied = true; if (unverified) state.entry.notebookUnverified = true;
       const currentHash = notebookHash(notebook);
-      const receipt = {role:'user',content:'[Notebook edits applied]\n'+JSON.stringify({baseHash:prepared.patch.baseHash,currentHash,verified:!unverified,...(prepared.rebased ? {rebasedFrom:patch.baseHash} : {}),operations:prepared.patch.operations.map(op => ({type:op.type,...(op.cellId ? {cellId:op.cellId} : {}),...(Number.isInteger(op.index) ? {index:op.index} : {})}))})};
-      updates.push(receipt); targetSession.messages.push(...updates); targetSession.meter = null;
+      const contextBaseline = projected && !unverified ? {
+        previousHash:previous.hash, previousFigureHash:previous.figureHash,
+        currentHash:projected.hash, figureHash:projected.figureHash
+      } : undefined;
+      const receipt = {role:'user',content:'[Notebook edits applied]\n'+JSON.stringify({baseHash:prepared.patch.baseHash,currentHash,verified:!unverified,contextBaseline,...(prepared.rebased ? {rebasedFrom:patch.baseHash} : {}),operations:prepared.patch.operations.map(op => ({type:op.type,...(op.cellId ? {cellId:op.cellId} : {}),...(Number.isInteger(op.index) ? {index:op.index} : {})}))})};
+      const updates = [receipt]; targetSession.messages.push(receipt); targetSession.meter = null;
       if (targetSession.activeNotebookTaskId === state.entry.notebookTaskId) delete targetSession.activeNotebookTaskId;
       const detail = `${describePatch(prepared.patch)}\n\nNotebook 哈希：${currentHash}`, title = unverified ? 'AI 修改已提交，未确认同步' : 'AI 修改已通过 RTC 同步';
       if (this.session === targetSession && !this.closed) {
         const event = this.logNotebookEvent(title, detail);
         if (event) { event.entry.modelMessages = updates; event.entry.sourceReplyId = state.entry.replyId; }
-        if (!unverified && operation.current()) { this.notebookSnapshot = notebookSnapshot(notebook); targetSession.notebookSnapshot = this.notebookSnapshot; }
+        if (projected && !unverified && operation.current()) { this.notebookSnapshot = projected; targetSession.notebookSnapshot = projected; }
         this.refreshNotebookDeltaLabel(); this.refreshStats(); this.refreshNotebookTaskStatus();
         if (unverified && operation.current()) this.setNotebookStatus('conflict','修改已提交，但服务器确认失败；请在 Jupyter 中核对，不要重复应用');
       } else targetSession.entries.push({label:'Notebook 操作',raw:'**'+title+'**\n\n'+detail,notebookEvent:true,modelMessages:updates,sourceReplyId:state.entry.replyId});
@@ -1054,7 +1158,7 @@ class ChatView extends ItemView {
       onAfterRender:follow => { if (follow && !state.disposed && !this.closed && thinkingBox.open) this.scroll(); }
     });
     state.sourceList = new SourceList({details:sourcesBox,body:sourcesBody,summary:sourcesSummary,getSources:() => state.entry.sources || [],getLanguage:() => this.plugin.uiLanguage});
-    state.patchView = new NotebookPatchView({host:patchHost,getPatch:() => state.entry.notebookPatch,getLanguage:() => this.plugin.uiLanguage,visible:!this.virtualObserver});
+    state.patchView = new NotebookPatchView({host:patchHost,getPatch:() => state.entry.notebookEditsIncomplete ? null : state.entry.notebookPatch,getLanguage:() => this.plugin.uiLanguage,visible:!this.virtualObserver});
     state.thinkingView.setVisible(!this.virtualObserver); state.sourceList.setVisible(!this.virtualObserver);
     row.__sdState = state; state.virtualVisible = !this.virtualObserver; this.virtualObserver?.observe(row);
     this.rows.add(state);
@@ -1109,6 +1213,7 @@ class ChatView extends ItemView {
   }
   async deleteConversion(entry, state) {
     if (this.isBusy() || state.disposed) return;
+    this.dismissFileRecovery();
     const entries = this.session.entries, index = entries.indexOf(entry);
     if (index < 0 || !entry.label.startsWith('MinerU · ')) return;
     const contribution = entryMessages(entry);
@@ -1119,7 +1224,7 @@ class ChatView extends ItemView {
       if (offset >= 0 && suffix.every((message,i) => sameMessage(this.messages[offset + i],message))) {
         this.messages.splice(offset,contribution.length);
       } else {
-        const retained = rebuildEntryMessages(entries.filter(item => item !== entry));
+        const retained = rebuildEntryMessages(entries.filter(item => item !== entry),this.session.detachedFileIds);
         this.messages.splice(0,this.messages.length,...retained); this.session.compactions = 0;
       }
       this.session.meter = null; this.reconcileNotebookSnapshot(); this.refreshNotebookDeltaLabel();
@@ -1134,6 +1239,7 @@ class ChatView extends ItemView {
   }
   async deleteTurn(entry) {
     if (this.isBusy()) return;
+    this.dismissFileRecovery();
     const index = this.session.entries.indexOf(entry), user = this.session.entries[index - 1];
     if (index < 1 || user?.label !== '你') return;
     const compressed = !!this.session.compactions;
@@ -1148,7 +1254,7 @@ class ChatView extends ItemView {
     this.session.entries.splice(index - 1,this.session.entries.length-index+1,...retainedSuffix);
     this.pruneNotebookTasks(invalidatedTaskIds);
     if (direct) this.messages.splice(offset, suffix.length,...retainedSuffix.flatMap(asMessages));
-    else { this.messages.splice(0, this.messages.length, ...rebuildEntryMessages(this.session.entries)); this.session.compactions = 0; }
+    else { this.messages.splice(0, this.messages.length, ...rebuildEntryMessages(this.session.entries,this.session.detachedFileIds)); this.session.compactions = 0; }
     this.session.meter = null;
     this.reconcileNotebookSnapshot(); this.refreshNotebookDeltaLabel();
     this.disposeRows(); this.feed.empty(); this.replyAnchor = null;
@@ -1156,7 +1262,11 @@ class ChatView extends ItemView {
     this.hideMentions(); const draft = this.input.value;
     this.input.value = user.raw + (draft.trim() ? '\n\n' + draft : ''); this.restoreComposerFocus(null, true); this.input.setSelectionRange(0, user.raw.length);
     for (const image of user.images || []) if (this.images.get(image.id) && !this.pendingImages.some(value => value.id === image.id)) { this.pendingImages.push(image); this.images.setPinned([image.id],true); }
-    for (const file of user.files || []) if (!file.notebookFigure && !this.pendingFiles.some(item => item.remote?.id === file.id)) this.pendingFiles.push({name:file.name,remote:file});
+    for (const file of draftAttachments(user)) {
+      if (!this.session.detachedFileIds?.includes(file.id) && !this.pendingFiles.some(item => item.remote?.id === file.id)) {
+        this.pendingFiles.push({name:file.name,remote:file});
+      }
+    }
     this.refreshPendingImages();
     this.refreshConversationOptions(); this.refreshStats(); this.refreshNotebookTaskStatus(); this.status.textContent = compressed && !direct ? '已删除本轮；原压缩摘要已移除，上下文由剩余对话重建。' : '已删除本轮，原提问已放回输入框。';
     await this.plugin.saveSession();
@@ -1171,7 +1281,7 @@ class ChatView extends ItemView {
   }
   async updateMentions() {
     const cursor = this.input.selectionStart, before = this.input.value.slice(0, cursor);
-    const match = /(?:^|\s)@([^\s@\[\]]*)$/.exec(before);
+    const match = /(?:^|\s)@([^\s@[\]]*)$/.exec(before);
     if (!match || this.controller || this.clearing || this.closed) { this.hideMentions(); return; }
     const ticket = this.mentionTicket = (this.mentionTicket || 0) + 1;
     this.mentionRange = { start: cursor - match[1].length - 1, end: cursor, prefix: before }; const query = match[1];
@@ -1188,7 +1298,10 @@ class ChatView extends ItemView {
       if (ticket !== this.mentionTicket || this.closed || this.plugin.libraryPath !== libraryPath) return;
       if (!this.mentionAtCursor()) { this.hideMentions(); return; }
       this.mentionItems = searchRecords(this.libraryRecords, query);
-      try { const id = arxivId(query); if (!findRecord(this.libraryRecords, id)) this.mentionItems.unshift({ id, title: ARXIV_IMPORT_HINT, authors: '', systemHint: true }); } catch {}
+      try {
+        const id = arxivId(query);
+        if (!findRecord(this.libraryRecords, id)) this.mentionItems.unshift({ id, title: ARXIV_IMPORT_HINT, authors: '', systemHint: true });
+      } catch { /* Partial IDs, author names and titles only use local suggestions. */ }
       this.mentionPopup.empty(); this.mentionPopup.hidden = false; this.mentionIndex = 0;
       this.input.setAttribute('aria-expanded','true'); this.input.removeAttribute('aria-activedescendant');
       if (!this.mentionItems.length) this.mentionPopup.createDiv({ text: '未找到文献；可输入完整 arXiv 编号入库', cls: 'sd-hint' });
@@ -1198,7 +1311,15 @@ class ChatView extends ItemView {
         button.createSpan({ text: item.id, cls: 'sd-mention-id' }); button.createSpan({ text: item.systemHint ? translate(item.title, this.plugin.uiLanguage) : item.title, cls: 'sd-mention-title' });
         button.addEventListener('mousedown', event => event.preventDefault()); button.addEventListener('click', () => this.selectMention(i));
       }
-    } catch (error) { if (ticket === this.mentionTicket && !this.closed) { if (!this.mentionAtCursor()) { this.hideMentions(); return; } this.mentionItems = []; this.mentionPopup.empty(); this.mentionPopup.createDiv({ cls: 'sd-hint', text: '无法读取文献库，请检查顶部路径设置。' }); this.mentionPopup.hidden = false; this.input.setAttribute('aria-expanded','true'); this.input.removeAttribute('aria-activedescendant'); } }
+    } catch {
+      if (ticket !== this.mentionTicket || this.closed) return;
+      if (!this.mentionAtCursor()) { this.hideMentions(); return; }
+      this.mentionItems = []; this.mentionPopup.empty();
+      this.mentionPopup.createDiv({ cls: 'sd-hint', text: '无法读取文献库，请检查顶部路径设置。' });
+      this.mentionPopup.hidden = false;
+      this.input.setAttribute('aria-expanded','true');
+      this.input.removeAttribute('aria-activedescendant');
+    }
   }
   selectMention(index) {
     if (!this.mentionAtCursor()) { this.hideMentions(); return; }
@@ -1284,7 +1405,23 @@ class ChatView extends ItemView {
       });
     }
   }
-  resetImages() { this.speech?.reset(); this.images.clear(); this.pendingImages = []; this.pendingFiles = []; this.refreshPendingImages(); }
+  resetImages() { this.fileChecks = null; this.dismissFileRecovery(); this.speech?.reset(); this.images.clear(); this.pendingImages = []; this.pendingFiles = []; this.refreshPendingImages(); }
+  dismissFileRecovery() {
+    this.fileRecovery?.remove();
+    this.fileRecovery = null;
+  }
+  removeFileReferences(ids) {
+    if (this.isBusy()) return;
+    this.dismissFileRecovery();
+    detachAttachments(this.session,ids);
+    this.fileChecks = null;
+    this.pendingFiles = this.pendingFiles.filter(file => !ids.includes(file.remote?.id));
+    this.refreshPendingImages();
+    this.refreshStats();
+    this.status.textContent = '已移除所选引用，可以继续发送或压缩。';
+    this.restoreComposerFocus(null,true);
+    void this.plugin.saveSession(this.session);
+  }
   async visionOptions(key, signal, reasoningEffort, imageIds = [], question = '') {
     const capabilities = await this.plugin.modelCatalog.get(key,'deepseek-flash',signal); check(signal);
     assertReasoningEffort(capabilities,reasoningEffort);
@@ -1296,7 +1433,7 @@ class ChatView extends ItemView {
   }
   scheduleStatsRefresh() {
     if (this.statsTimer || this.closed) return;
-    this.statsTimer = setTimeout(() => { this.statsTimer = null; this.refreshStats(); }, 1000);
+    this.statsTimer = window.setTimeout(() => { this.statsTimer = null; this.refreshStats(); }, 1000);
   }
   showUsage(state, usage, durationMs) {
     if (state.disposed || this.closed) return;
@@ -1318,7 +1455,7 @@ class ChatView extends ItemView {
   update(state, text, record = true, schedule = true) {
     if (state.disposed || this.closed) return;
     state.raw = text; if (record) state.entry.raw = text; state.version++;
-    if (schedule && !state.timer) state.timer = setTimeout(() => { state.timer = null; void this.render(state); }, 100);
+    if (schedule && !state.timer) state.timer = window.setTimeout(() => { state.timer = null; void this.render(state); }, 100);
   }
   revealDelta(state, chunk) {
     if (state.disposed || this.closed || !chunk) return;
@@ -1331,7 +1468,7 @@ class ChatView extends ItemView {
     }
     state.tailText.appendData(chunk);
     if (!state.timer && !state.running && state.raw.length > state.committed) {
-      state.timer = setTimeout(() => { state.timer = null; void this.render(state); }, STREAM_MARKDOWN_MS);
+      state.timer = window.setTimeout(() => { state.timer = null; void this.render(state); }, STREAM_MARKDOWN_MS);
     }
     if (this.canFollow(state) && (!state.lastScrollSet || now - state.lastScrollSet >= 50)) { this.scroll(); state.lastScrollSet = now; }
   }
@@ -1378,7 +1515,7 @@ class ChatView extends ItemView {
     host.append(tail);
   }
   async render(state) {
-    if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+    if (state.timer) { window.clearTimeout(state.timer); state.timer = null; }
     if (state.disposed || this.closed) return;
     state.sourceList?.refresh(); if (!state.streaming) state.thinkingView?.refresh();
     if (state.entry.notebookPatch) this.addPatchAction(state);
@@ -1422,7 +1559,7 @@ class ChatView extends ItemView {
     }
     if (!state.disposed && !this.closed && state.rendered !== state.version) {
       if (state.streaming) {
-        if (!state.timer) state.timer = setTimeout(() => { state.timer = null; void this.render(state); }, STREAM_MARKDOWN_MS);
+        if (!state.timer) state.timer = window.setTimeout(() => { state.timer = null; void this.render(state); }, STREAM_MARKDOWN_MS);
       } else await this.render(state);
     }
   }
@@ -1437,7 +1574,7 @@ class ChatView extends ItemView {
   disposeRow(state) {
     this.selectionDeferredRows?.delete(state); this.thinkingCollapseDeferredRows?.delete(state);
     this.virtualObserver?.unobserve(state.element);
-    state.disposed = true; state.raw = ''; clearTimeout(state.timer);
+    state.disposed = true; state.raw = ''; window.clearTimeout(state.timer);
     state.thinkingView?.dispose(); state.sourceList?.dispose(); state.patchView?.dispose();
     state.markdownCache?.clear(); state.component = null;
   }
@@ -1449,6 +1586,7 @@ class ChatView extends ItemView {
   }
   async run(work) {
     if (this.isBusy()) return;
+    this.dismissFileRecovery();
     const doc = this.input.ownerDocument;
     const origin = doc.activeElement;
     const restoreComposerFocus = origin === this.input || origin === this.sendButton;
@@ -1462,8 +1600,12 @@ class ChatView extends ItemView {
     try { await work(controller.signal); }
     catch (error) {
       if (this.controller === controller && !this.closed) {
+        this.fileChecks = null;
         if (!controller.signal.aborted && (!error.authService || requestKeys[error.authService] === this.plugin.keys[error.authService])) this.plugin.openExpiredKeyPage(error);
         this.status.textContent = controller.signal.aborted ? '已停止。云端已提交的解析任务可能继续运行。' : (error.message || '操作失败，请重试');
+        if (!controller.signal.aborted && (['FILE_UNAVAILABLE','DOCUMENT_LIMIT','IMAGE_LIMIT'].includes(error.code) || error.rejectedAttachments)) {
+          showFileRecovery(this,error);
+        }
       }
     } finally {
       await this.plugin.saveSession(targetSession);
@@ -1490,14 +1632,34 @@ class ChatView extends ItemView {
     if (result) { this.resetNotebookDelta(); await this.plugin.saveSession(); }
     return result;
   }
+  createTurn() {
+    return new TurnContext({
+      ...this.currentCapabilities(),session:this.session,model:this.plugin.model,reasoningEffort:this.plugin.reasoningEffort,
+      notebookClient:this.notebookClient,notebookIdentity:this.notebookIdentity(),notebookEpoch:this.notebookAttempt,
+      currentNotebook:() => this.closed ? null : {client:this.notebookClient,identity:this.notebookIdentity(),epoch:this.notebookAttempt}
+    });
+  }
   async manualCompress() {
     if (this.controller || this.clearing || this.closed) return;
     if (!this.messages.length) { this.status.textContent = '暂无可压缩的上下文'; return; }
     if (!this.plugin.keys.deepseek) { this.status.textContent = '请先填写 DeepSeek 密钥'; return; }
     await this.run(async signal => {
-      const model = this.plugin.model;
-      if (fileIds(this.messages).length) assertFileModel(model);
-      await this.compress(this.plugin.keys.deepseek, signal, 0, model, true); check(signal); this.status.textContent = '';
+      const turn = this.createTurn(), key = this.plugin.keys.deepseek;
+      if (fileIds(this.messages).length) {
+        assertFileModel(turn.model);
+        const restored = await resolveFileReferences(turn,key,signal,new Map(),[],this.pendingFiles);
+        check(signal);
+        this.pendingFiles = this.pendingFiles.filter(file => !restored.has(file));
+        assertDocumentLimit(this.session,[]);
+        assertImageLimit(this.session);
+      }
+      try {
+        await this.compress(key,signal,0,turn.model,true,null,turn.reasoningEffort);
+      } catch (error) {
+        if ([400,413,422].includes(error.httpStatus)) error.rejectedAttachments = true;
+        throw error;
+      }
+      check(signal); this.status.textContent = '';
     });
   }
   async send() {
@@ -1508,8 +1670,7 @@ class ChatView extends ItemView {
     const key = this.plugin.keys.deepseek; const model = this.plugin.model;
     const libraryPath = this.plugin.libraryPath, mineruKey = this.plugin.keys.mineru;
     const reasoningEffort = this.plugin.reasoningEffort;
-    const turn = new TurnContext({...this.currentCapabilities(),session:this.session,model,reasoningEffort,notebookClient:this.notebookClient,notebookIdentity:this.notebookIdentity(),notebookEpoch:this.notebookAttempt,
-      currentNotebook:() => this.closed ? null : {client:this.notebookClient,identity:this.notebookIdentity(),epoch:this.notebookAttempt}});
+    const turn = this.createTurn();
     const {webEnabled,imagesEnabled,notebookSendMode} = turn;
     const resumeTaskId = this.resumeNotebookTaskId || null;
     const attachments = this.pendingImages.map(image => ({...image}));
@@ -1544,22 +1705,17 @@ class ChatView extends ItemView {
         return {kind:'image_description',images:result.images,question:args.question,...(args.region ? {region:args.region} : {}),description:result.text,cached:result.cached};
       }} : null;
       const nativeWeb = isFlashModel(model) && !turn.notebookAvailable && !imageTools;
-      const files = [];
-      const attachFile = async file => {
+      const fileChecks = nextFileChecks(this.fileChecks,key);
+      this.fileChecks = fileChecks;
+      const batch = [...pendingFiles];
+      const queuePaper = file => {
         assertFileModel(model);
-        this.status.textContent = '正在上传附件…';
-        const record = file.remote || await prepareFile(file,targetSession,key,signal); check(signal);
-        if (!files.some(value => value.id === record.id)) files.push(record);
-        return `File: ${record.name}`;
+        batch.push(file);
+        return `File: ${file.name}`;
       };
-      for (const file of pendingFiles.filter(file => !file.remote)) await attachFile(file);
-      for (const file of pendingFiles.filter(file => file.remote)) {
-        const current = targetSession.files?.find(item => item.hash === file.remote.hash) || file.remote;
-        await attachFile({remote:current});
-      }
       const available = capabilities.contextWindow - contextReserve(capabilities);
       const webMaterials = [], sources = [];
-      const addSource = source => { if (source && typeof source.url === 'string' && !sources.some(item => item.url === source.url)) sources.push({url:source.url,title:source.title || source.url}); };
+      const addSource = sourceCollector(sources);
       const web = new WebReferences({key,signal,http:this.plugin.webHttp,existingMessages:this.messages,
         onStatus:value => { if (!signal.aborted && !this.closed) this.status.textContent = value; },
         onReference:material => { webMaterials.push(material); addSource(material); },
@@ -1567,46 +1723,64 @@ class ChatView extends ItemView {
       });
       const urls = webEnabled ? extractWebMentions(text).filter(url => { try { arxivId(url); return false; } catch { return true; } }) : [];
       const webUrlSet = new Set(urls);
-      for (const url of nativeWeb ? [] : urls) { const result = JSON.parse(await web.execute('fetch_page',{url})); addSource(result); check(signal); }
+      if (!nativeWeb && urls.length) {
+        const pages = web.prepareBatch(urls.map(url => ({name:'fetch_page',arguments:{url}})));
+        try {
+          for (const index of urls.keys()) {
+            addSource(JSON.parse(await pages.execute(index)));
+            check(signal);
+          }
+        } finally { pages.close(); }
+      }
       const libraryText = text.replace(/@\[(https?:\/\/(?:\[[^\]\r\n]+\]|[^\]\r\n])*)\]/gi,(match,url) => { if (webEnabled) return webUrlSet.has(publicWebUrl(url)) ? url : match; try { arxivId(url); return match; } catch { return url; } });
       const materials = [];
-      const fullExpanded = text ? await expandMentions(libraryText, libraryPath, mineruKey, signal, value => { if (!signal.aborted && !this.closed) this.status.textContent = value; }, parseFile, { materials, onFile:attachFile, onWarning:value => this.notice(value), selectText: (body, name, format) => this.selectTextRange(body, name, signal, format) }) : userText; check(signal); this.libraryRecords = null;
-      const recoveredFiles = new Set();
-      for (;;) {
-        try {
-          await validateFiles([...this.messages,{role:'user',content:files.map(file => ({type:'file',file_id:file.id}))}],key,signal);
-          break;
-        } catch (error) {
-          const expired = targetSession.files?.find(file => file.id === error.fileId);
-          if (error.code !== 'FILE_UNAVAILABLE' || !expired || recoveredFiles.has(expired.id)) throw error;
-          const live = turn.readNotebook();
-          if (!live) throw error;
-          const {changed} = notebookDelta(live,null);
-          const cell = changed.find(cell => cell.figures?.some(image => image.digest === expired.hash));
-          if (!cell) throw error;
-          const image = cell.figures.find(image => image.digest === expired.hash);
-          recoveredFiles.add(expired.id);
-          const restored = await prepareFile(figureFile(live,cell.index,image),targetSession,key,signal);
-          if (!turn.notebookAvailable) throw error;
-          for (let i=0;i<files.length;i++) if (files[i].id===expired.id) files[i]=restored;
+      const fullExpanded = text ? await expandMentions(libraryText, libraryPath, mineruKey, signal, value => { if (!signal.aborted && !this.closed) this.status.textContent = value; }, parseFile, { materials, deferPdf:true, onFile:queuePaper, onWarning:value => this.notice(value), selectText: (body, name, format) => this.selectTextRange(body, name, signal, format) }) : userText; check(signal); this.libraryRecords = null;
+      await preflightDocuments(batch,targetSession,signal);
+      if (batch.length) {
+        const live = turn.readNotebook();
+        const delta = live && notebookDelta(live,notebookSendMode === 'all' ? null : this.notebookSnapshot);
+        await preflightImages([...batch,...notebookFigureFiles(live,delta)],targetSession,signal);
+        check(signal);
+      }
+      // Direct attachments precede @ references and win if they share a file ID.
+      // Origin belongs to this turn, not to the reusable upload record.
+      const filesById = new Map();
+      for (const [index,file] of batch.entries()) {
+        if (file.remote) continue;
+        this.status.textContent = '正在上传附件…';
+        const record = await prepareFile(file,targetSession,key,signal,{fileChecks});
+        check(signal);
+        if (!filesById.has(record.id)) {
+          filesById.set(record.id,{...record,libraryReference:index >= pendingFiles.length});
         }
       }
+      // Resolve restored draft IDs after replacement files have renewed any expired IDs.
+      for (const {remote} of pendingFiles) {
+        if (!remote) continue;
+        const current = targetSession.files?.find(item => item.hash === remote.hash && item.purpose === remote.purpose) || remote;
+        filesById.set(current.id,{...current,libraryReference:false});
+      }
+      const files = [...filesById.values()];
+      await resolveFileReferences(turn,key,signal,fileChecks,files);
       check(signal);
+      assertDocumentLimit(targetSession,files);
       let notebookExtra = '', sentNotebookSnapshot = null, notebookForEdits = null, submittedDelta = null;
       const preparedFigures = new Map();
-      const prepareFigures = async (notebook,delta) => {
-        const records = new Map();
-        for (const cell of delta?.changed || []) for (const figure of cell.figures || []) {
+      const prepareFigures = async (notebook,delta,otherFiles = []) => {
+        const candidates = notebookFigureFiles(notebook,delta);
+        if (!candidates.length) return [];
+        assertFileModel(model);
+        await preflightImages([...otherFiles,...candidates],targetSession,signal);
+        const records = [];
+        for (const file of candidates) {
           if (!turn.notebookAvailable) return [];
-          assertFileModel(model);
-          if (!preparedFigures.has(figure.digest)) {
-            const file = figureFile(notebook,cell.index,figure);
-            const record = await prepareFile(file,targetSession,key,signal); check(signal);
-            preparedFigures.set(figure.digest,{...record,notebookFigure:true});
+          if (!preparedFigures.has(file.hash)) {
+            const record = await prepareFile(file,targetSession,key,signal,{fileChecks}); check(signal);
+            preparedFigures.set(file.hash,{...record,notebookFigure:true});
           }
-          records.set(figure.digest,preparedFigures.get(figure.digest));
+          records.push(preparedFigures.get(file.hash));
         }
-        return turn.notebookAvailable ? [...records.values()] : [];
+        return turn.notebookAvailable ? records : [];
       };
       const refreshNotebookExtra = () => {
         if (notebookSendMode === 'none') return;
@@ -1648,15 +1822,20 @@ class ChatView extends ItemView {
       expanded = compose();
       if (estimateMessages([{role:'user',content:expanded}]) > extra) { await this.compress(key, signal, estimateMessages([{role:'user',content:expanded}]) + metadata.schemaTokens, model, false, capabilities, reasoningEffort, systemPrompt, includeReasoning, metadata); check(signal); refreshNotebookExtra(); updateRequestMetadata(); expanded = compose(); }
       if (requestInputTokens(this.session,estimateMessages([{role:'user',content:expanded}]) + metadata.schemaTokens,metadata) >= available) throw Error('本轮输入和现有上下文仍超过可用空间，请缩小引用或选择更短范围');
-      const figureFiles = await prepareFigures(notebookForEdits,submittedDelta); check(signal);
+      const figureFiles = await prepareFigures(notebookForEdits,submittedDelta,files); check(signal);
       if (submittedDelta && !turn.notebookAvailable) { refreshNotebookExtra(); expanded = compose(); }
       const submittedFiles = [...files,...figureFiles];
+      assertImageLimit(targetSession,submittedFiles);
       let observedLiveSnapshot = sentNotebookSnapshot;
       updateRequestMetadata();
       const tools = turnTools(turn.notebookAvailable ? editBuffer : null,webEnabled,imageTools,undefined,nativeWeb), schema = toolSchemaMetadata(tools), schemaTokens = schema.schemaTokens;
       Object.assign(metadata,schema);
       outputBudget(this.session,estimateMessages([{role:'user',content:expanded}])+schemaTokens,capabilities,metadata);
-      if (this.input.value === submittedDraft) this.input.value = '';
+      const previous = {
+        messages:targetSession.messages.slice(), meter:targetSession.meter, compactions:targetSession.compactions,
+        notebookSnapshot:this.notebookSnapshot, clearedDraft:this.input.value === submittedDraft
+      };
+      if (previous.clearedDraft) this.input.value = '';
       const submittedNotebookContext = notebookExtra + editTaskContext();
       this.resumeNotebookTaskId = null; const question = this.row('你', userText, null, text && fullExpanded !== libraryText ? fullExpanded.slice(libraryText.length).trim() : '',attachments,files); question.entry.contextText = fullExpanded + webText() + composeImages(false) + submittedNotebookContext + requestContext; if (notebookExtra) question.entry.notebookAttached = true;
       if (initialImageResult) question.entry.imageAnalysis = {question:imageQuestion,model:'deepseek-flash',cached:initialImageResult.cached};
@@ -1664,6 +1843,11 @@ class ChatView extends ItemView {
       this.pendingFiles = this.pendingFiles.filter(file => !pendingFiles.includes(file));
       this.pendingImages = this.pendingImages.filter(image => !attachments.some(sent => sent.id === image.id)); this.images.setPinned(attachments.map(image => image.id),false); this.refreshPendingImages(); this.refreshConversationOptions();
       const output = this.row(model); let answer = '';
+      const resumedEntry = resumeTaskId && targetSession.entries.findLast(item => item.notebookTaskId === resumeTaskId);
+      if (resumedEntry?.notebookEditsIncomplete) {
+        output.entry.notebookEditsIncomplete = true;
+        output.entry.missingEditCells = resumedEntry.missingEditCells || [];
+      }
       output.entry.replyId = `reply-${Date.now().toString(36)}-${Math.random().toString(36).slice(2,10)}`; output.entry.modelMessages = [];
       output.entry.requestCapabilities = {webEnabled,tools:tools.map(tool => tool.function?.name || tool.type)};
       if (editBuffer) output.entry.notebookTaskIdentity = notebookIdentity;
@@ -1672,7 +1856,7 @@ class ChatView extends ItemView {
       const user = { role: 'user', content: contentWithFiles(expanded,submittedFiles,this.messages) };
       if (submittedFiles.length) question.entry.modelMessages = [copyMessage(user)];
       this.messages.push(user); this.refreshStats();
-      clearTimeout(output.timer); output.timer = null; output.streaming = true;
+      window.clearTimeout(output.timer); output.timer = null; output.streaming = true;
       this.startFollowing(output);
       const pacer = new TextPacer({ incremental: true, frameMs: 32, getRate: () => 0, signal, onFrame: async chunk => {
         if (signal.aborted || this.closed || output.disposed) return;
@@ -1693,7 +1877,7 @@ class ChatView extends ItemView {
         output.thinkingPlaybackFailed = true; syncThinkingShown(); return null;
       });
       const displaying = pacer.run().then(() => null, error => error);
-      let usage, failure, notebookAvailabilityNotified = false;
+      let usage, failure, rolledBack = false, notebookAvailabilityNotified = false, receivedServerTool = false;
       const notifyNotebookUnavailable = () => {
         if (!editBuffer || turn.notebookAvailable || notebookAvailabilityNotified) return;
         notebookAvailabilityNotified = true;
@@ -1703,18 +1887,23 @@ class ChatView extends ItemView {
       try {
         const requestStarted = Date.now()-initialImageDurationMs;
         const result = await runToolTurn({key,session:targetSession,signal,model,reasoningEffort,systemPrompt,capabilities,nativeWeb,web:webEnabled ? web : null,webEnabled,notebook:editBuffer,notebookAvailable:() => turn.notebookAvailable,images:imageTools,userText,send:chat,
+          needsEditCorrection:!!output.entry.notebookEditsIncomplete,
+          missingEditCells:output.entry.missingEditCells,
           beforeRequest:async (extra,requestSchema) => {
             const notebookWasAvailable = turn.notebookAvailable;
+            let notebookChanged = false;
             if (editBuffer) {
               const latest = turn.readNotebook(), delta = latest ? notebookDelta(latest,observedLiveSnapshot) : null;
               if (delta && (delta.changed.length || delta.removed.length)) {
                 const update = {role:'user',content:notebookContext(delta)+'\n\n[Notebook changed during generation]\nThe user changed the live Notebook. Preserve those changes. The edit task is still based on its original snapshot; use the task currentHash, not this live hash, for staging. Reconciliation is required before applying. Task: '+JSON.stringify(editBuffer.status())};
-                  const figures = await prepareFigures(latest,delta); check(signal);
-                  if (turn.notebookAvailable) {
-                    update.content = contentWithFiles(update.content,figures,[]);
-                    targetSession.messages.push(update); output.entry.modelMessages.push(update); targetSession.meter = null; this.plugin.scheduleSessionSave(targetSession);
-                    observedLiveSnapshot = delta.snapshot; sentNotebookSnapshot = delta.snapshot;
-                  }
+                const figures = await prepareFigures(latest,delta); check(signal);
+                if (turn.notebookAvailable) {
+                  assertImageLimit(targetSession,figures);
+                  update.content = contentWithFiles(update.content,figures,targetSession.messages);
+                  targetSession.messages.push(update); output.entry.modelMessages.push(update); targetSession.meter = null; this.plugin.scheduleSessionSave(targetSession);
+                  observedLiveSnapshot = delta.snapshot; sentNotebookSnapshot = delta.snapshot;
+                  notebookChanged = true;
+                }
               }
             }
             notifyNotebookUnavailable();
@@ -1722,12 +1911,26 @@ class ChatView extends ItemView {
             const currentSchema = requestSchema && notebookWasAvailable === turn.notebookAvailable ? requestSchema : toolSchemaMetadata(turnTools(turn.notebookAvailable ? editBuffer : null,webEnabled,imageTools,undefined,nativeWeb));
             await this.compress(key,signal,currentSchema.schemaTokens,model,false,capabilities,reasoningEffort,systemPrompt,turn.includeReasoning,currentSchema); check(signal);
             notifyNotebookUnavailable();
+            return {notebookChanged};
+          },
+          onNotebookIncomplete:(incomplete,missingCells) => {
+            if (incomplete) {
+              output.entry.notebookEditsIncomplete = true;
+              output.entry.missingEditCells = missingCells;
+              output.patchButton?.remove();
+              output.patchButton = null;
+              this.showNotebookPatchPreview(output);
+            } else {
+              delete output.entry.notebookEditsIncomplete;
+              delete output.entry.missingEditCells;
+            }
+            this.plugin.scheduleSessionSave(targetSession);
           },
           onCheckpoint:async state => {
             if (!editBuffer?.status().started) return;
             output.entry.notebookTaskId = editBuffer.taskId; output.entry.notebookTaskRevision = editBuffer.revision;
             output.entry.notebookTaskIdentity = notebookIdentity;
-            if (editBuffer.done) { output.entry.notebookPatch = editBuffer.result(); this.addPatchAction(output); this.showNotebookPatchPreview(output); }
+            if (editBuffer.done && !output.entry.notebookEditsIncomplete) { output.entry.notebookPatch = editBuffer.result(); this.addPatchAction(output); this.showNotebookPatchPreview(output); }
             if (state) {
               (targetSession.notebookTasks ||= Object.create(null))[editBuffer.taskId] = {state,identity:notebookIdentity,sourceReplyId:output.entry.replyId};
               if (!editBuffer.done) targetSession.activeNotebookTaskId = editBuffer.taskId;
@@ -1738,7 +1941,8 @@ class ChatView extends ItemView {
           onAnnotations:annotations => { for (const annotation of annotations) addSource(annotation.url_citation || annotation); if (sources.length) { output.entry.sources = [...sources]; output.sourceList.refresh(); } },
           onServerToolEvent:event => {
             if (signal.aborted || this.closed || output.disposed) return;
-            responsePhase = 'status'; this.status.textContent = '正在检索网页…';
+            responsePhase = 'status';
+            this.status.textContent = ['image_search','deep_image_search'].includes(event.call?.kind) ? '正在搜索图片…' : '正在检索网页…';
             for (const source of event.call?.sources || []) addSource(source);
             addSource(event.call?.page);
             if (sources.length) { output.entry.sources = [...sources]; output.sourceList.refresh(); this.plugin.scheduleSessionSave(targetSession); }
@@ -1761,8 +1965,13 @@ class ChatView extends ItemView {
           },
           onMessage:message => { output.entry.modelMessages.push(message); this.plugin.scheduleSessionSave(targetSession); },
           onRecord:record => {
+            if (record.type === 'server_tool_event') receivedServerTool = true;
             if (record.error || record.unfinishedToolCalls?.length || record.rejectedToolCalls?.length) (output.entry.failedRequests ||= []).push(record);
-            if (record.type === 'tool_result') { try { const data = JSON.parse(record.message.content); for (const source of data.results || [data]) addSource(source); } catch {} }
+            if (record.type === 'tool_result') {
+              let data;
+              try { data = JSON.parse(record.message.content); } catch { return; }
+              for (const source of Array.isArray(data?.results) ? data.results : [data]) addSource(source);
+            }
             if (record.type === 'response') {
               for (const step of record.message.server_tool_calls || []) for (const call of step.calls || []) {
                 for (const source of call.sources || []) addSource(source);
@@ -1805,10 +2014,42 @@ class ChatView extends ItemView {
         this.showUsage(output, usage, Math.max(1, Date.now() - requestStarted)); this.refreshStats();
       } catch (error) {
         failure = error;
+        const invalidRequest = error.code === 'IMAGE_LIMIT' || [400,413,422].includes(error.httpStatus || error.status) ||
+          error.serviceType === 'invalid_request_error' ||
+          ['invalid_request_error','context_length_exceeded','file_expired'].includes(error.serviceCode);
+        // A request that failed before receiving a reply belongs in the draft.
+        // Preserve partial responses and tool activity, including interrupted calls.
+        if (!signal.aborted && error.name !== 'AbortError' && !this.closed && this.session === targetSession &&
+            !receivedServerTool && !error.toolCalls?.length && !error.stagedPatch &&
+            !output.entry.modelMessages.some(message => message.role === 'assistant' || message.role === 'tool')) {
+          rolledBack = true;
+          targetSession.messages.splice(0,targetSession.messages.length,...previous.messages);
+          targetSession.meter = previous.meter;
+          targetSession.compactions = previous.compactions;
+          targetSession.entries = targetSession.entries.filter(entry => entry !== question.entry && entry !== output.entry);
+          if (previous.notebookSnapshot && turn.notebookAvailable) {
+            this.notebookSnapshot = targetSession.notebookSnapshot = previous.notebookSnapshot;
+          }
+          this.resumeNotebookTaskId = resumeTaskId;
+          if (editBuffer && !resumeTaskId) this.notebookTaskBuffers.delete(editBuffer.taskId);
+          if (previous.clearedDraft && !this.input.value) this.input.value = submittedDraft;
+          this.pendingFiles.unshift(...pendingFiles);
+          this.pendingImages.unshift(...attachments);
+          this.images.setPinned(attachments.map(image => image.id),true);
+          this.endFollowing(output);
+          for (const state of [question,output]) {
+            this.disposeRow(state);
+            this.rows.delete(state);
+            state.element.remove();
+          }
+          this.refreshNotebookDeltaLabel();
+          this.refreshConversationOptions();
+          error.rejectedAttachments = invalidRequest && fileIds(previous.messages).length > 0;
+        }
         if (error.toolProtocolError) output.entry.toolProtocolError = error.toolProtocolError;
         if (error.stagedPatch) output.entry.notebookPatch = error.stagedPatch;
         if (sources.length) output.entry.sources = sources;
-        if (!signal.aborted) { if (initialImageUsage || error.turnUsage || error.usage) this.showUsage(output, addUsage(initialImageUsage,error.turnUsage || error.usage)); this.refreshStats(); }
+        if (!signal.aborted && !rolledBack) { if (initialImageUsage || error.turnUsage || error.usage) this.showUsage(output, addUsage(initialImageUsage,error.turnUsage || error.usage)); this.refreshStats(); }
       } finally {
         question.entry.contextText = fullExpanded + webText(true,output.entry.modelMessages,false) + composeImages(false) + submittedNotebookContext + requestContext;
         if (output.entry.raw !== answer) output.entry.displayText = answer;
@@ -1816,10 +2057,11 @@ class ChatView extends ItemView {
       }
       if (!signal.aborted && pacer.pending) this.status.textContent = failure ? '连接已结束，正在显示已接收的部分内容…' : '正在完成渲染…';
       const displayError = await displaying; const thinkingError = await thinkingDisplay;
+      if (rolledBack) throw failure;
       if (signal.aborted || displayError || thinkingError) this.endFollowing(output);
       output.thinkingView.finish();
       if (signal.aborted && !this.closed && !output.disposed && this.session === targetSession) {
-        clearTimeout(output.timer); output.timer = null;
+        window.clearTimeout(output.timer); output.timer = null;
         // Keep the text already shown, and invalidate any unfinished Markdown snapshot.
         output.streaming = false; output.version++; output.rendered = output.version;
         output.sourceList.refresh();
@@ -1832,7 +2074,7 @@ class ChatView extends ItemView {
       if (output.entry.notebookPatch) void this.render(output).catch(() => { this.showNotebookPatchPreview(output); });
       else await abortableTask(this.render(output),signal);
       check(signal);
-      this.addNotebookResumeAction(output); this.refreshNotebookTaskStatus();
+      this.addPatchAction(output); this.addNotebookResumeAction(output); this.refreshNotebookTaskStatus();
       if (failure) throw failure;
       if (!answer.trim() && !output.entry.notebookPatch) throw new Error('服务未返回文本，请重试');
       updateRequestMetadata();
@@ -1905,9 +2147,11 @@ class ChatView extends ItemView {
       }
     }
   }
-  async onClose() {
-    this.speech?.dispose();
-    this.hideMentions(); const shutdown = this.disconnectNotebook(); this.closed = true; this.conversationTransition = null; this.confirmationFinish?.();
+  closePanel() {
+    if (this.closed) return this.closePromise;
+    this.closed = true;
+    this.speech?.dispose(); this.speech = null;
+    this.hideMentions(); const shutdown = this.disconnectNotebook(); this.conversationTransition = null; this.confirmationFinish?.();
     this.notebookPreview?.removeEventListener('toggle',this.notebookPreviewToggleListener); this.notebookPreviewToggleListener = null;
     const doc = this.input?.ownerDocument;
     doc?.defaultView?.removeEventListener('focus', this.windowFocusListener);
@@ -1916,8 +2160,13 @@ class ChatView extends ItemView {
     this.windowFocusListener = null; this.copySelectionListener = null; this.selectionChangeListener = null;
     this.pendingComposerFocus = false; this.pendingComposerFocusOrigin = null;
     this.localeObserver?.disconnect(); this.localeObserver = null; this.controller?.abort(); this.controller = null; this.activeTurn = null; this.activeRequestMetadata = null; this.resetImages(); this.notebookTaskBuffers.clear(); this.activeNotebookEdit = null;
-    clearTimeout(this.statsTimer); this.statsTimer = null; this.disposeRows(); this.virtualObserver?.disconnect(); this.virtualObserver = null;
-    this.contentEl.empty(); await shutdown; await this.plugin.saveSession();
+    window.clearTimeout(this.statsTimer); this.statsTimer = null; this.disposeRows(); this.virtualObserver?.disconnect(); this.virtualObserver = null;
+    this.contentEl.empty();
+    this.closePromise = Promise.all([shutdown,this.plugin.saveSession(this.session)]);
+    return this.closePromise;
+  }
+  async onClose() {
+    await this.closePanel();
   }
 }
 module.exports = class SimpleDeepSeek extends Plugin {
@@ -2035,11 +2284,11 @@ module.exports = class SimpleDeepSeek extends Plugin {
   scheduleSessionSave(session = this.session) {
     const item = this.conversations.find(item => item.session === session);
     if (!item || this.retiredConversationIds.has(item.id) || this.sessionTimers.has(session)) return;
-    this.sessionTimers.set(session,setTimeout(() => { this.sessionTimers.delete(session); void this.saveSession(session); },3000));
+    this.sessionTimers.set(session,window.setTimeout(() => { this.sessionTimers.delete(session); void this.saveSession(session); },3000));
   }
   cancelSessionSave(session) {
     const timer = this.sessionTimers.get(session);
-    if (timer !== undefined) { clearTimeout(timer); this.sessionTimers.delete(session); }
+    if (timer !== undefined) { window.clearTimeout(timer); this.sessionTimers.delete(session); }
   }
   conversationRecord(current) {
     return current?.session && (current.session.messages.length || current.session.entries.length || this.conversationNames[current.id] || this.persistedConversationIds.has(current.id))
@@ -2136,9 +2385,9 @@ module.exports = class SimpleDeepSeek extends Plugin {
     return this.saveQueue;
   }
   onunload() {
-    for (const leaf of this.app.workspace.getLeavesOfType(VIEW)) { leaf.view.controller?.abort(); leaf.view.resetImages?.(); leaf.view.disposeRows?.();  }
+    for (const {view} of this.app.workspace.getLeavesOfType(VIEW)) {
+      if (view instanceof ChatView && view.plugin === this) void view.closePanel();
+    }
     for (const session of new Set([...this.sessionTimers.keys(),...this.failedSessionSaves,this.session])) void this.saveSession(session);
-    this.app.workspace.detachLeavesOfType(VIEW);
-    // Keep the final snapshot available while asynchronous view-close saves finish.
   }
 };

@@ -1,5 +1,5 @@
 const {createHash} = require('node:crypto');
-const {imageMime} = require('./vision');
+const {imageMime,storedImageDimensions} = require('./vision');
 
 const imageFormats = Object.freeze({'image/png':'png','image/jpeg':'jpg','image/webp':'webp','image/gif':'gif'});
 
@@ -36,9 +36,21 @@ function figureFile(notebook, cellIndex, figure) {
   const padding = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0;
   return {
     name:'notebook-'+figure.digest+'.'+imageFormats[figure.mime],
+    hash:figure.digest,
+    ...storedImageDimensions(Buffer.from(encoded.slice(0,128),'base64')),
     size:Math.floor(encoded.length*3/4)-padding,
     arrayBuffer:async () => Buffer.from(encoded,'base64')
   };
 }
 
-module.exports = {outputFigures,figureFile};
+function notebookFigureFiles(notebook,delta) {
+  const files = new Map();
+  for (const cell of delta?.changed || []) {
+    for (const figure of cell.figures || []) {
+      if (!files.has(figure.digest)) files.set(figure.digest,figureFile(notebook,cell.index,figure));
+    }
+  }
+  return [...files.values()];
+}
+
+module.exports = {outputFigures,figureFile,notebookFigureFiles};

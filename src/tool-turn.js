@@ -43,7 +43,7 @@ const readImageTool = {
 };
 function turnTools(notebook, webEnabled = true, images = null, batchTokens = DEFAULT_BATCH_TOKENS, nativeWeb = false) {
   if (nativeWeb && webEnabled && !notebook && !images) return [{type:'deepseek_web_search'},{type:'deepseek_read_url'}];
-  const stage = {...notebookTool,function:{...notebookTool.function,description:notebookTool.function.description+' Current recommendedBatchTokens: '+batchTokens+'.'}};
+  const stage = {...notebookTool,function:{...notebookTool.function,description:notebookTool.function.description+' Use one edit call per response, grouping edits in operations. Current recommendedBatchTokens: '+batchTokens+'.'}};
   return [...(webEnabled ? webTools : []), ...(notebook ? [stage, readNotebookTool] : []), ...(images ? [readImageTool] : [])];
 }
 function toolSchemaMetadata(tools) {
@@ -131,6 +131,50 @@ function toolSignature(call, args) {
     return call.function.name+'\n'+canonicalArguments(args);
   } catch { return original; }
 }
+function stageEditCalls(notebook, calls, needsCorrection, missingCells) {
+  const batches = calls.map(call => JSON.parse(call.function.arguments));
+  if (needsCorrection && !batches.some(batch => batch?.operations?.length)) {
+    throw Error('上次修改未成功暂存，请先补齐被拒绝的操作');
+  }
+  const targets = new Set();
+  for (const batch of batches) {
+    if (!Array.isArray(batch?.operations)) continue;
+    for (const op of batch.operations) {
+      const target = op?.type === 'source_chunk' ? op.operation : op;
+      if (target?.cellId) targets.add(target.cellId);
+    }
+  }
+  if (batches.at(-1)?.done && [...missingCells].some(id => !targets.has(id))) {
+    throw Error('上次修改未成功暂存，请先补齐被拒绝的操作');
+  }
+  let status;
+  try {
+    if (batches.length === 1) status = notebook.stage(batches[0]);
+    else {
+      if (!notebook.stageBatch) throw Error('Notebook 修改需要合并为一次调用');
+      status = notebook.stageBatch(batches)[0];
+    }
+  } catch (error) {
+    // A corrected response must account for all identifiable cells from a
+    // rejected parallel group, even if it uses several later checkpoints.
+    if (batches.length > 1) {
+      for (const cell of notebook.notebook?.cells || []) if (cell.id && targets.has(cell.id)) missingCells.add(cell.id);
+    }
+    throw error;
+  }
+  if (!status.replayed) for (const id of targets) missingCells.delete(id);
+  return status;
+}
+
+function editFailure(error, current) {
+  const stale = error.code === 'STALE_STAGING_HASH' || error.cause?.code === 'STALE_STAGING_HASH';
+  return {
+    code: stale ? 'stale_staging_hash' : 'notebook_batch_rejected',
+    batchRejected:true, executed:false, applied:false, ...current,
+    retry:current.done ? 'This task is closed. Report that the remaining edits were not staged.' :
+      'No part of this batch was staged. Retry all rejected edits in one ordered operations array with the returned currentHash as baseHash. Preserve earlier accepted edits.'
+  };
+}
 function unavailableBatch(error, tools) {
   if (error?.category !== 'unavailable_tool' || error.incomplete !== false || error.finishReason !== 'tool_calls' || !Array.isArray(error.toolCalls) || !error.toolCalls.length) return null;
   const available = new Set(tools.filter(tool => tool.type === 'function').map(tool => tool.function.name)), ids = new Set();
@@ -145,8 +189,8 @@ function unavailableBatch(error, tools) {
   if (!unavailableTools.length) return null;
   return { calls: copyMessage({role:'assistant',content:'',tool_calls:error.toolCalls}).tool_calls, unavailableTools, availableTools:tools.map(tool => tool.function?.name || tool.type) };
 }
-async function runToolTurn({ key, session, signal, model, reasoningEffort, systemPrompt, capabilities, web, webEnabled = true, nativeWeb = false, notebook = null, notebookAvailable = () => true, images = null, userText,
-  send = chat, onRawText = () => {}, onText = () => {}, onThinking = () => {}, onToolProgress = () => {}, onServerToolEvent = () => {}, onAnnotations = () => {}, onMessage = () => {}, onRecord = () => {}, onUsage = () => {}, onStatus = () => {}, onProtocolIssue = () => {}, onCheckpoint = async () => {}, beforeRequest = async () => {} }) {
+async function runToolTurn({ key, session, signal, model, reasoningEffort, systemPrompt, capabilities, web, webEnabled = true, nativeWeb = false, notebook = null, notebookAvailable = () => true, images = null, userText, needsEditCorrection = false, missingEditCells = [],
+  send = chat, onRawText = () => {}, onText = () => {}, onThinking = () => {}, onToolProgress = () => {}, onServerToolEvent = () => {}, onAnnotations = () => {}, onMessage = () => {}, onRecord = () => {}, onUsage = () => {}, onStatus = () => {}, onProtocolIssue = () => {}, onNotebookIncomplete = () => {}, onCheckpoint = async () => {}, beforeRequest = async () => {} }) {
   let recommendedBatchTokens = DEFAULT_BATCH_TOKENS, lengthFailures = 0, toolFailures = 0;
   let notebookRevoked = false;
   const currentNotebook = () => {
@@ -164,7 +208,18 @@ async function runToolTurn({ key, session, signal, model, reasoningEffort, syste
   const rejectedRequests = new Set();
   const successfulResults = new Map();
   const append = message => { session.messages.push(message); onMessage(message); return message; };
-  const finishPatch = () => { if (!notebook) return null; try { return notebook.result(); } catch { return null; } };
+  let incompleteEdits = needsEditCorrection;
+  const missingCells = new Set(missingEditCells);
+  const markIncomplete = value => {
+    if (!value && !incompleteEdits) return;
+    incompleteEdits = value;
+    onNotebookIncomplete(value,[...missingCells]);
+  };
+  const finishPatch = () => { if (!notebook || incompleteEdits) return null; try { return notebook.result(); } catch { return null; } };
+  const reportTool = (call,result) => {
+    const message = append({role:'tool',tool_call_id:call.id,content:result});
+    onRecord({type:'tool_result',name:call.function.name,message:copyMessage(message)});
+  };
   const checkpoint = async () => { if (notebook && typeof notebook.exportState === 'function') await onCheckpoint(notebook.exportState()); };
   const stagingStatus = () => notebook?.status ? notebook.status() : {currentHash:notebook?.currentHash};
   try { while (true) {
@@ -172,7 +227,11 @@ async function runToolTurn({ key, session, signal, model, reasoningEffort, syste
     const notebookForRequest = currentNotebook();
     tools = turnTools(notebookForRequest, webEnabled, images, recommendedBatchTokens, nativeWeb);
     let schema = toolSchemaMetadata(tools);
-    await beforeRequest(schema.schemaTokens,{...schema}); check(signal);
+    const changes = await beforeRequest(schema.schemaTokens,{...schema}); check(signal);
+    if (changes?.notebookChanged) {
+      for (const signature of successfulResults.keys()) if (signature.startsWith('read_notebook\n')) successfulResults.delete(signature);
+      for (const signature of failures) if (signature.startsWith('read_notebook\n')) failures.delete(signature);
+    }
     if (notebookForRequest !== currentNotebook()) {
       tools = turnTools(null, webEnabled, images, recommendedBatchTokens, nativeWeb);
       schema = toolSchemaMetadata(tools);
@@ -209,6 +268,7 @@ async function runToolTurn({ key, session, signal, model, reasoningEffort, syste
     if (attached || failure) onRecord({type:'response',message:copyMessage(assistant),...(failure ? {error:failure.message,finishReason:failure.finishReason,unfinishedToolCalls:failure.toolCalls || []} : {}),...(rejected ? {rejectedToolCalls:copyMessage(assistant).tool_calls,rejection:{category:rejection.category,error:rejection.message,finishReason:rejection.finishReason,unavailableTools:rejected.unavailableTools}} : {})});
     if (requested) { totalUsage = addUsage(totalUsage, usage); onUsage(usage, assistant, {includeReasoning:metadata.includeReasoning,...schema,...(tools.some(tool => tool.type.startsWith('deepseek_')) ? {aggregateUsage:true} : {})}); }
     if (rejected) {
+      if (notebook && calls.some(call => call.function.name === 'stage_notebook_edits')) markIncomplete(true);
       let repeated = false;
       for (const call of calls) {
         const signature = toolSignature(call);
@@ -225,6 +285,7 @@ async function runToolTurn({ key, session, signal, model, reasoningEffort, syste
       continue;
     }
     if (failure) {
+      if (notebook && [...calls,...(failure.toolCalls || [])].some(call => call.function?.name === 'stage_notebook_edits')) markIncomplete(true);
       if (!signal.aborted && notebook && failure.finishReason === 'length' && failure.toolCalls?.some(call => call.function?.name === 'stage_notebook_edits')) {
         if (!currentNotebook()) {
           if (++unavailableAttempts < MAX_RECOVERY_FAILURES) {
@@ -272,7 +333,7 @@ async function runToolTurn({ key, session, signal, model, reasoningEffort, syste
     if (!calls.length) {
       if (currentNotebook() && !finishPatch()) {
         const status = notebook.status ? notebook.status() : null;
-        if (status?.pendingChunks || status?.started) {
+        if (status?.pendingChunks || (status?.started && !status.done)) {
           const signature = JSON.stringify(status);
           if (failures.has(signature)) throw Object.assign(Error('Notebook 修改尚未完整收齐，未提供应用操作；请继续生成'),{turnUsage:totalUsage});
           failures.add(signature);
@@ -284,64 +345,90 @@ async function runToolTurn({ key, session, signal, model, reasoningEffort, syste
       return {usage:totalUsage,patch:finishPatch(),hasText};
     }
     let fatal = null;
-    for (const call of calls) {
-      if (!fatal && notebook && ['stage_notebook_edits','read_notebook'].includes(call.function.name) && !currentNotebook()) {
-        const message = append({role:'tool',tool_call_id:call.id,content:JSON.stringify({error:'本次 Notebook 连接已失效，工具未执行；重新连接后可在下一轮继续',code:'notebook_unavailable',executed:false,applied:false,...stagingStatus()})});
-        onRecord({type:'tool_result',name:call.function.name,message:copyMessage(message)});
-        continue;
-      }
-      let result, acceptedProgress = false, noProgress = false;
-      try {
-        if (fatal) throw fatal;
-        check(signal);
-        const args = JSON.parse(call.function.arguments);
-        if (!args || typeof args !== 'object' || Array.isArray(args)) throw Error('工具参数必须是 JSON 对象');
-        if (call.function.name === 'stage_notebook_edits' && notebook) {
-          onStatus('正在收集并验证 Notebook 修改…');
-          const before = stagingStatus(), status = notebook.stage(args);
-          acceptedProgress = stagingProgress(before,status);
-          if (acceptedProgress) { lengthFailures = 0; toolFailures = 0; truncations.clear(); }
-          try { await checkpoint(); } catch (error) { throw Object.assign(error,{checkpointFailure:true,stageAccepted:true}); }
-          result = JSON.stringify({status:'staged_for_review',...status,recommendedBatchTokens,applied:false});
-          noProgress = !acceptedProgress;
-        } else if (call.function.name === 'read_notebook' && notebook) result = JSON.stringify(readNotebook(notebook,args));
-        else if (call.function.name === 'read_image' && images) {
-          imageArguments(args);
-          let acceptingUsage = true;
-          try {
-            result = imageResult(await images.execute(args, { onUsage: usage => {
-              if (!acceptingUsage) return;
-              totalUsage = addUsage(totalUsage, usage);
-              onUsage(usage, null, {auxiliary:true,kind:'image'});
-            } }));
-          } finally { acceptingUsage = false; }
+    const edits = calls.filter(call => call.function.name === 'stage_notebook_edits');
+    const webBatch = webEnabled && web?.prepareBatch && calls.length > 1
+      ? web.prepareBatch(calls.map(call => call.function)) : null;
+    let editReceipt;
+    try {
+      for (const [index,call] of calls.entries()) {
+        const isEdit = call.function.name === 'stage_notebook_edits' && !!notebook;
+        // Sibling writes form a single transaction. Every original call ID receives
+        // its receipt in wire order, even if cancellation arrived at the checkpoint.
+        if (isEdit && editReceipt) {
+          reportTool(call,editReceipt);
+          continue;
         }
-        else if (webEnabled && web && ['search_web','fetch_page'].includes(call.function.name)) result = await web.execute(call.function.name,args);
-        else throw Error('工具不可用');
-        const signature = toolSignature(call,args);
-        const progress = resultProgressKey(call.function.name,result);
-        let observed = successfulResults.get(signature);
-        if (observed?.has(progress)) {
-          const error = Error('工具重复返回相同结果，没有新的进展；请使用已有结果回答，或更改请求');
-          if (!['search_web','fetch_page'].includes(call.function.name)) throw error;
-          if (failures.has(signature)) fatal ||= error;
-          failures.add(signature); onStatus(error.message); noProgress = true;
+        if (!fatal && notebook && ['stage_notebook_edits','read_notebook'].includes(call.function.name) && !currentNotebook()) {
+          if (isEdit) markIncomplete(true);
+          reportTool(call,JSON.stringify({error:'本次 Notebook 连接已失效，工具未执行；重新连接后可在下一轮继续',code:'notebook_unavailable',executed:false,applied:false,...stagingStatus()}));
+          continue;
         }
-        if (!observed) { observed = new Set(); successfulResults.set(signature, observed); }
-        observed.add(progress);
-        if (noProgress) {
-          if (++toolFailures >= MAX_RECOVERY_FAILURES) throw Error('工具重复返回相同结果，没有新的进展；请使用已有结果回答，或更改请求');
-        } else toolFailures = 0;
-      } catch (error) {
-        const signature = toolSignature(call);
-        if (!noProgress) toolFailures++;
-        if (signal.aborted || error.authExpired || error.httpStatus === 402 || error.checkpointFailure || toolFailures >= MAX_RECOVERY_FAILURES || failures.has(signature)) fatal ||= error;
-        failures.add(signature);
-        result = JSON.stringify({error:error.message,executed:!!error.stageAccepted,...(error.stageAccepted ? {staged:true,applied:false,...stagingStatus()} : {}),...(notebook ? {recommendedBatchTokens} : {})});
+        let result, acceptedProgress = false, noProgress = false;
+        const groupKey = isEdit && edits.length > 1 ? 'stage_notebook_edits\n' + edits.map(edit => contentHash(toolSignature(edit))).join(':') : null;
+        try {
+          if (fatal) throw fatal;
+          check(signal);
+          const args = isEdit ? undefined : JSON.parse(call.function.arguments);
+          if (!isEdit && (!args || typeof args !== 'object' || Array.isArray(args))) throw Error('工具参数必须是 JSON 对象');
+          if (isEdit) {
+            onStatus('正在收集并验证 Notebook 修改…');
+            if (edits.length > 1 && calls[index+edits.length-1] !== edits.at(-1)) throw Error('Notebook 修改需要合并为一次调用');
+            const before = stagingStatus(), status = stageEditCalls(notebook,edits,incompleteEdits,missingCells);
+            acceptedProgress = stagingProgress(before,status);
+            if (acceptedProgress) {
+              lengthFailures = 0; toolFailures = 0; truncations.clear();
+              markIncomplete(missingCells.size > 0);
+            }
+            try { await checkpoint(); } catch (error) { throw Object.assign(error,{checkpointFailure:true,stageAccepted:true}); }
+            result = JSON.stringify({status:'staged_for_review',...status,recommendedBatchTokens,applied:false});
+            noProgress = !acceptedProgress;
+          } else if (call.function.name === 'read_notebook' && notebook) result = JSON.stringify(readNotebook(notebook,args));
+          else if (call.function.name === 'read_image' && images) {
+            imageArguments(args);
+            let acceptingUsage = true;
+            try {
+              result = imageResult(await images.execute(args, { onUsage: usage => {
+                if (!acceptingUsage) return;
+                totalUsage = addUsage(totalUsage, usage);
+                onUsage(usage, null, {auxiliary:true,kind:'image'});
+              } }));
+            } finally { acceptingUsage = false; }
+          }
+          else if (webEnabled && web && ['search_web','fetch_page'].includes(call.function.name)) {
+            result = webBatch ? await webBatch.execute(index) : await web.execute(call.function.name,args);
+          }
+          else throw Error('工具不可用');
+          const signature = groupKey || toolSignature(call,args);
+          const progress = resultProgressKey(call.function.name,result);
+          let observed = successfulResults.get(signature);
+          if (observed?.has(progress)) {
+            const error = Error('工具重复返回相同结果，没有新的进展；请使用已有结果回答，或更改请求');
+            if (!['search_web','fetch_page'].includes(call.function.name)) throw error;
+            if (failures.has(signature)) fatal ||= error;
+            failures.add(signature); onStatus(error.message); noProgress = true;
+          }
+          if (!observed) { observed = new Set(); successfulResults.set(signature, observed); }
+          observed.add(progress);
+          if (noProgress) {
+            if (++toolFailures >= MAX_RECOVERY_FAILURES) throw Error('工具重复返回相同结果，没有新的进展；请使用已有结果回答，或更改请求');
+          } else toolFailures = 0;
+        } catch (error) {
+          const signature = groupKey || toolSignature(call);
+          if (!noProgress) toolFailures++;
+          if (signal.aborted || error.authExpired || error.httpStatus === 402 || error.checkpointFailure || toolFailures >= MAX_RECOVERY_FAILURES || failures.has(signature)) fatal ||= error;
+          failures.add(signature);
+          const stageFailed = isEdit && !error.stageAccepted && !noProgress;
+          if (stageFailed) markIncomplete(true);
+          const receipt = {error:error.message,executed:!!error.stageAccepted};
+          if (error.stageAccepted && isEdit) Object.assign(receipt,{staged:true,applied:false},stagingStatus());
+          if (stageFailed) Object.assign(receipt,editFailure(error,stagingStatus()),{missingCellIds:[...missingCells]});
+          if (notebook) receipt.recommendedBatchTokens = recommendedBatchTokens;
+          result = JSON.stringify(receipt);
+        }
+        if (isEdit) editReceipt = result;
+        reportTool(call,result);
       }
-      const message = append({role:'tool',tool_call_id:call.id,content:result});
-      onRecord({type:'tool_result',name:call.function.name,message:copyMessage(message)});
-    }
+    } finally { webBatch?.close(); }
     if (fatal) throw fatal;
     check(signal);
   } } catch (error) {

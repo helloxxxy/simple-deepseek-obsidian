@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const { runToolTurn, addUsage, turnTools, toolSchemaMetadata } = require('./src/tool-turn');
 const { SYSTEM_PROMPT } = require('./src/context');
 const { NotebookEditBuffer, notebookHash } = require('./src/notebook');
+const { WebReferences } = require('./src/web');
 
 const usage = n => ({ prompt_tokens: n * 100, completion_tokens: n * 10, prompt_cache_hit_tokens: n * 60, prompt_cache_miss_tokens: n * 40, total_tokens: n * 110, completion_tokens_details: { reasoning_tokens: n * 3 } });
 const call = (id, name, args) => ({ id, type: 'function', function: { name, arguments: typeof args === 'string' ? args : JSON.stringify(args) } });
@@ -95,6 +96,87 @@ function nativeHarness(script, extras = {}) {
   },options);
   return h;
 }
+
+test('a model batch overlaps standalone HTTP transfers and sends ordered receipts with a cached duplicate', async () => {
+  const calls = [
+    call('s1','search_web',{query:'alpha'}),
+    call('s2','search_web',{query:'beta'}),
+    call('s3','search_web',{query:'gamma'}),
+    call('p1','fetch_page',{url:'https://example.com/delta'}),
+    call('p2','fetch_page',{url:'https://example.com/delta#same-page'}),
+    call('s4','search_web',{query:'epsilon'})
+  ];
+  const h = nativeHarness([{calls},{text:'All results received.'}],{model:'deepseek-v4-pro',webEnabled:true});
+  const completed=[], selected=[];
+  let active=0, peak=0, selectors=0;
+  h.options.web = new WebReferences({
+    key:h.options.key,signal:h.controller.signal,existingMessages:h.session.messages,
+    http:async (_url,{body})=>{
+      const input=JSON.parse(body), label=input.query || 'delta';
+      active++; peak=Math.max(peak,active);
+      if (label==='alpha') await new Promise(setImmediate);
+      await new Promise(setImmediate);
+      active--; completed.push(label);
+      const source={url:'https://example.com/'+label,content:label};
+      return Buffer.from(JSON.stringify(input.query ? {results:[source]} : source));
+    },
+    selectText:async content=>{
+      assert.equal(selectors++,0);
+      await new Promise(setImmediate);
+      selected.push(content);
+      selectors--;
+      return content;
+    }
+  });
+  await h.run();
+  assert.equal(peak,4);
+  assert.equal(completed.length,5);
+  assert.ok(completed.indexOf('beta') < completed.indexOf('alpha'));
+  assert.deepEqual(selected,['alpha','beta','gamma','delta','epsilon']);
+  assert.equal(h.requests.length,2);
+  const receipts=h.requests[1].body.messages.filter(message=>message.role==='tool');
+  assert.deepEqual(receipts.map(message=>message.tool_call_id),calls.map(item=>item.id));
+  assert.deepEqual(receipts,h.session.messages.filter(message=>message.role==='tool'));
+  assert.equal(JSON.parse(receipts[3].content).content,'delta');
+  assert.equal(JSON.parse(receipts[4].content).already_in_context,true);
+});
+
+test('cancelling a parallel web tool turn aborts the active window and pairs every model call once',async()=>{
+  const calls=Array.from({length:9},(_,i)=>call('search-'+i,'search_web',{query:'topic '+i}));
+  const h=nativeHarness([{calls}],{webEnabled:true});
+  const signals=[];
+  h.options.web=new WebReferences({
+    key:h.options.key,signal:h.controller.signal,existingMessages:h.session.messages,
+    http:async (_url,{signal})=>{signals.push(signal);return new Promise(()=>{});}
+  });
+  const pending=h.run();
+  await new Promise(setImmediate);
+  h.controller.abort();
+  await assert.rejects(pending,{name:'AbortError'});
+  assert.equal(signals.length,4);
+  assert.ok(signals.every(signal=>signal.aborted));
+  assert.equal(h.requests.length,1);
+  const receipts=h.session.messages.filter(message=>message.role==='tool');
+  assert.deepEqual(receipts.map(item=>item.tool_call_id),calls.map(item=>item.id));
+  assert.ok(receipts.every(receipt=>JSON.parse(receipt.content).error));
+  assert.deepEqual(h.options.web.retainedMaterials,[]);
+});
+
+test('unavailable tools do not prefetch a valid web call in the rejected batch',async()=>{
+  const h=nativeHarness([
+    {calls:[call('search','search_web',{query:'should not run'}),call('missing','read_notebook',{})]},
+    {text:'Continuing without tools.'}
+  ],{webEnabled:true});
+  let transfers=0;
+  h.options.web=new WebReferences({
+    key:h.options.key,signal:h.controller.signal,existingMessages:h.session.messages,
+    http:async()=>{transfers++;return Buffer.from('{"results":[]}');}
+  });
+  await h.run();
+  assert.equal(transfers,0);
+  assert.equal(h.requests.length,2);
+  assert.ok(h.session.messages.filter(item=>item.role==='tool').every(item=>JSON.parse(item.content).executed===false));
+});
 
 test('tool request budgets reuse the measured schema once and report detached actual schema metadata',async()=>{
   const {rememberUsage,contextTokens,contextReserve}=require('./src/context'),preflight=[],reported=[];

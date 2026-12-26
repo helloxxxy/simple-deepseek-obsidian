@@ -5,7 +5,8 @@ function selectionInside(body) {
   const selection = body.ownerDocument.getSelection?.();
   if (!selection || selection.isCollapsed) return false;
   for (let index = 0; index < selection.rangeCount; index++) {
-    try { if (selection.getRangeAt(index).intersectsNode(body)) return true; } catch {}
+    try { if (selection.getRangeAt(index).intersectsNode(body)) return true; }
+    catch { continue; }
   }
   return false;
 }
@@ -134,8 +135,6 @@ class ThinkingView {
       if (!chunk || (chunk.newline && chunk.length + next - cursor > THINKING_CHUNK_CHARS)) {
         flush();
         const element = doc.createElement('div'); element.className = 'sd-thinking-chunk';
-        element.style.whiteSpace = 'pre-wrap'; element.style.overflowWrap = 'anywhere';
-        element.style.margin = '0';
         const text = doc.createTextNode(''); element.append(text); this.#body.append(element);
         chunk = { element, text, length: 0, newline: true }; this.#chunks.push(chunk);
       }

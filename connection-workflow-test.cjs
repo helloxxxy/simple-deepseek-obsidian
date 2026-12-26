@@ -13,6 +13,405 @@ const firstPlot='R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
 const secondPlot='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2XkAAAAASUVORK5CYII=';
 const plot=(mime,base64)=>({output_type:'display_data',data:{[mime]:base64,'text/plain':'<Figure>'}});
 
+test('plugin unload preserves workspace leaves, flushes received text and closes each owned resource once',async()=>{
+  let signal, releaseServer, closes=0, unsubscribed=0, stops=0, tracks=0;
+  const server={child:{pid:1}};
+  const env=ui(async(_key,_messages,requestSignal,write)=>{
+    signal=requestSignal;
+    write('Partial answer');
+    await new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));
+  },async()=>'',{jupyterLocalApi:{stopLocalJupyter:async local=>{
+    assert.equal(local,server);stops++;
+    await new Promise(resolve=>releaseServer=resolve);
+  }}});
+  await env.plugin.onload();
+  env.plugin.keys.deepseek='mock';
+  const view=env.plugin.factory({});
+  await view.onOpen();
+  const leaf={view}, inactive={view:{closePanel(){assert.fail('foreign view closed');}}};
+  env.plugin.app={workspace:{getLeavesOfType:()=>[leaf,inactive],detachLeavesOfType(){assert.fail('workspace layout changed');}}};
+  const book=notebook('print(1)');
+  view.notebookClient={...client(book),close(){closes++;}};
+  view.stopNotebookChanges=()=>{unsubscribed++;};
+  view.localJupyter=server;
+  view.notebookPreview.open=true;
+  view.renderNotebookPreview(book);
+  assert.equal(view.notebookPreviewCells.size,1);
+  const speech=view.speech, recording=new AbortController();
+  speech.recording={controller:recording,stream:{getTracks:()=>[{stop(){tracks++;}}]}};
+  view.input.value='Question';
+  const sending=view.send();
+  await until(()=>signal && view.session.entries.at(-1).raw==='Partial answer');
+  env.plugin.onunload();
+  assert.ok(signal.aborted);
+  assert.ok(recording.signal.aborted && speech.closed);
+  assert.equal(view.notebookPreviewCells.size,0);
+  assert.equal(view.rows.size,0);
+  assert.equal(view.controller,null);
+  const closing=view.onClose();
+  await sending;
+  await env.plugin.saveQueue;
+  assert.equal(env.conversationState.get(env.plugin.activeConversationId).session.entries.at(-1).raw,'Partial answer');
+  assert.equal(env.plugin.sessionTimers.size,0);
+  releaseServer();
+  await closing;
+  assert.equal(closes,1);
+  assert.equal(unsubscribed,1);
+  assert.equal(stops,1);
+  assert.equal(tracks,1);
+  assert.equal(leaf.view,view);
+});
+
+test('an unload during an RTC handshake releases the owned server but never a reused one',async()=>{
+  for (const owned of [true,false]) {
+    let finish,closes=0,stops=0;
+    class ConnectingClient {
+      async connect(){await new Promise(resolve=>finish=resolve);return notebook('late connection');}
+      close(){closes++;}
+    }
+    const server={name:'test.ipynb',root:'C:/example',baseUrl:'http://127.0.0.1:1',token:'test',...(owned?{child:{pid:1}}:{reused:true})};
+    const env=ui(async()=>{},async()=>'',{
+      keyState:{jupyterExecutablePath:'C:/example/jupyter',notebookFilePath:'C:/example/test.ipynb'},
+      jupyterLocalApi:{startLocalJupyter:async()=>server,stopLocalJupyter:async local=>{stops++;assert.equal(local,server);}},
+      notebookApi:{...api,JupyterRtcClient:ConnectingClient}
+    });
+    await env.plugin.onload();
+    const view=env.plugin.factory({});
+    await view.onOpen();
+    env.plugin.app={workspace:{getLeavesOfType:()=>[{view}]}};
+    view.notebookMode=true;
+    const connecting=view.connectNotebook();
+    await until(()=>finish);
+    const controller=view.notebookConnectController;
+    env.plugin.onunload();
+    assert.ok(controller.signal.aborted);
+    finish();
+    await Promise.all([connecting,view.onClose(),env.plugin.saveQueue]);
+    assert.equal(closes,1);
+    assert.equal(stops,owned?1:0);
+    assert.equal(view.notebookClient,null);
+    assert.equal(env.opened.length,0);
+  }
+});
+
+function editCell(cellId,source) {
+  return {type:'set_source',cellId,source};
+}
+
+async function parallelEditView(respond) {
+  const book = notebook('x = 1');
+  book.cells.push({...notebook('y = 2').cells[0],id:'second'});
+  const baseHash = api.notebookHash(book);
+  const edit = (id,operations,done=true,hash=baseHash) => call(id,'stage_notebook_edits',{baseHash:hash,operations,done});
+  const requests = [];
+  const env = ui(async (_key,messages,_signal,append,_http,options) => {
+    requests.push(structuredClone(messages));
+    const reply = respond({step:requests.length,edit,baseHash,messages});
+    if (typeof reply === 'string') append(reply); else options.onToolCalls(reply);
+    return usage;
+  },async()=>'',{saved:{uiLanguage:'en',webEnabled:false}});
+  await env.plugin.onload();
+  env.plugin.keys.deepseek='fake';
+  const view = env.plugin.factory({});
+  await view.onOpen();
+  view.notebookMode=true;
+  view.notebookClient=client(book);
+  view.input.value='Update both cells';
+  await view.send();
+  return {...env,view,book,requests,reply:view.session.entries.at(-1)};
+}
+
+test('two same-base Notebook edits produce one complete review and two ordered receipts',async t=>{
+  const env=await parallelEditView(({step,edit})=>step===1
+    ? [edit('A',[editCell('base','x = 3')]),edit('B',[editCell('second','y = 4')])]
+    : 'Ready for review.');
+  t.after(()=>env.view.onClose());
+  const receipts=env.requests[1].filter(message=>message.role==='tool');
+  assert.deepEqual(receipts.map(message=>message.tool_call_id),['A','B']);
+  const results=receipts.map(message=>JSON.parse(message.content));
+  assert.ok(results.every(result=>result.revision===1&&result.completedOperations===2&&result.applied===false));
+  assert.equal(results[0].currentHash,results[1].currentHash);
+  assert.deepEqual(env.reply.notebookPatch.operations.map(op=>op.cellId),['base','second']);
+  assert.equal(env.doc.querySelectorAll('.sd-notebook-apply').length,1);
+  assert.equal(env.doc.querySelector('.sd-notebook-apply').disabled,false);
+  assert.deepEqual(env.book.cells.map(cell=>cell.source),['x = 1','y = 2']);
+  const restored=api.NotebookEditBuffer.restore(env.view.session.notebookTasks[env.reply.notebookTaskId].state);
+  assert.equal(restored.result().operations.length,2);
+});
+
+test('a rejected Notebook group cannot expose a partial edit via text or after a restart',async()=>{
+  const env=await parallelEditView(({step,edit,baseHash})=>step===1
+    ? [edit('A',[editCell('base','x = 3')]),edit('B',[editCell('base','x = 4')])]
+    : 'Ready.\n```notebook-patch\n'+JSON.stringify({baseHash,operations:[editCell('base','x = 3')]})+'\n```');
+  const receipts=env.requests[1].filter(m=>m.role==='tool').map(m=>JSON.parse(m.content));
+  assert.ok(receipts.length===2 && receipts.every(r=>r.executed===false&&r.batchRejected&&r.revision===0));
+  assert.equal(env.reply.notebookPatch,undefined);
+  assert.ok(env.reply.notebookEditsIncomplete);
+  assert.equal(env.doc.querySelector('.sd-notebook-apply'),null);
+  assert.ok(env.doc.querySelector('.sd-notebook-regenerate'));
+  await env.view.onClose();
+  const reopened=ui(async()=>assert.fail('unexpected request'),async()=>'',{saved:env.saved.at(-1),conversationState:env.conversationState});
+  await reopened.plugin.onload();
+  const next=reopened.plugin.factory({});
+  await next.onOpen();
+  assert.equal(reopened.doc.querySelector('.sd-notebook-apply'),null);
+  assert.ok(reopened.doc.querySelector('.sd-notebook-regenerate'));
+  await next.onClose();
+});
+
+test('a rejected sibling group can retry together at the reported staging hash',async t=>{
+  const env=await parallelEditView(({step,edit,messages})=>{
+    if (step===1) return [edit('A',[editCell('base','x = 3')]),edit('B',[editCell('second','y = 4')],true,'0'.repeat(64))];
+    if (step===2) return [edit('retry',[editCell('base','x = 5'),editCell('second','y = 6')],true,JSON.parse(messages.at(-1).content).currentHash)];
+    return 'Ready.';
+  });
+  t.after(()=>env.view.onClose());
+  assert.equal(env.requests.length,3);
+  assert.ok(!env.reply.notebookEditsIncomplete);
+  assert.deepEqual(env.reply.notebookPatch.operations.map(op=>op.source),['x = 5','y = 6']);
+  assert.equal(env.doc.querySelectorAll('.sd-notebook-apply').length,1);
+  assert.equal(env.doc.querySelector('.sd-notebook-regenerate'),null);
+});
+
+test('a retry omitting a rejected sibling cannot finalize just the first cell',async t=>{
+  const env=await parallelEditView(({step,edit})=>{
+    if (step===1) return [edit('A',[editCell('base','x = 3')]),edit('B',[editCell('second','y = 4')],true,'0'.repeat(64))];
+    if (step===2) return [edit('only-A',[editCell('base','x = 3')])];
+    return 'Ready.';
+  });
+  t.after(()=>env.view.onClose());
+  assert.equal(env.requests.length,3);
+  const result=JSON.parse(env.requests[2].at(-1).content);
+  assert.deepEqual(result.missingCellIds,['base','second']);
+  assert.equal(result.revision,0);
+  assert.equal(env.reply.notebookPatch,undefined);
+  assert.equal(env.doc.querySelector('.sd-notebook-apply'),null);
+});
+
+test('a live change resets the repeated-read guard but a stationary Notebook still stops looping',async t=>{
+  const book=notebook('x = 1');
+  let step=0;
+  const env=ui(async(_key,_messages,_signal,_append,_http,options)=>{
+    step++;
+    options.onToolCalls([call('read-'+step,'read_notebook',{cellIds:['base']})]);
+    if (step===1) book.cells[0].outputs=[plot('image/gif',firstPlot)];
+    return usage;
+  },async()=>'',{saved:{uiLanguage:'en',webEnabled:false}});
+  await env.plugin.onload();
+  env.plugin.keys.deepseek='fixture';
+  const view=env.plugin.factory({});
+  t.after(()=>view.onClose());
+  await view.onOpen();
+  view.notebookMode=true;
+  view.notebookClient=client(book);
+  view.input.value='Check the figure';
+  await view.send();
+  const receipts=view.messages.filter(m=>m.role==='tool').map(m=>JSON.parse(m.content));
+  assert.equal(step,4);
+  assert.equal(receipts[1].kind,'notebook_cells');
+  assert.equal(receipts[2].executed,false);
+  assert.equal(receipts[3].executed,false);
+  assert.equal(env.fileUploads.length,1);
+});
+
+test('a stale staging hash cannot be completed with an empty retry after partial progress',async t=>{
+  const env=await parallelEditView(({step,edit,messages})=>{
+    if (step===1) return [edit('start',[editCell('base','x = 3')],false)];
+    if (step===2) return [edit('stale',[editCell('second','y = 4')])];
+    if (step===3) return [edit('empty',[],true,JSON.parse(messages.at(-1).content).currentHash)];
+    return 'Please retry.';
+  });
+  t.after(()=>env.view.onClose());
+  const stale=JSON.parse(env.requests[2].at(-1).content);
+  assert.equal(stale.code,'stale_staging_hash');
+  assert.equal(stale.revision,1);
+  assert.equal(stale.completedOperations,1);
+  assert.equal(env.reply.notebookPatch,undefined);
+  assert.equal(env.doc.querySelector('.sd-notebook-apply'),null);
+  assert.ok(env.doc.querySelector('.sd-notebook-resume'));
+});
+
+test('an additional rejected edit revokes an earlier review button for the same reply',async t=>{
+  const env=await parallelEditView(({step,edit})=>{
+    if (step===1) return [edit('first',[editCell('base','x = 3')])];
+    if (step===2) return [edit('second',[editCell('second','y = 4')])];
+    return 'This reply includes an unresolved edit.';
+  });
+  t.after(()=>env.view.onClose());
+  assert.equal(env.requests.length,3);
+  assert.equal(env.reply.notebookEditsIncomplete,true);
+  assert.equal(env.doc.querySelector('.sd-notebook-apply'),null);
+  assert.ok(env.doc.querySelector('.sd-notebook-regenerate'));
+  assert.deepEqual(env.book.cells.map(cell=>cell.source),['x = 1','y = 2']);
+});
+
+test('old incomplete parallel receipts cannot revive a one-cell review after upgrade',async t=>{
+  const first=await parallelEditView(({step,edit})=>step===1 ? [edit('a',[editCell('base','x = 3')])] : 'Done.');
+  await first.view.onClose();
+  const record=first.conversationState.get(first.plugin.activeConversationId);
+  for (const messages of [record.session.messages,record.session.entries.at(-1).modelMessages]) {
+    const assistant=messages.find(message=>message.tool_calls);
+    assistant.tool_calls.push(call('b','stage_notebook_edits',{baseHash:record.session.entries.at(-1).notebookPatch.baseHash,operations:[editCell('second','y = 4')],done:true}));
+    messages.splice(messages.indexOf(assistant)+2,0,{role:'tool',tool_call_id:'b',content:JSON.stringify({error:'Already finalized',executed:false})});
+  }
+  const next=ui(async()=>assert.fail(),async()=>'',{saved:first.saved.at(-1),conversationState:first.conversationState});
+  await next.plugin.onload();
+  const view=next.plugin.factory({});
+  t.after(()=>view.onClose());
+  await view.onOpen();
+  assert.ok(view.session.entries.at(-1).notebookEditsIncomplete);
+  assert.equal(next.doc.querySelector('.sd-notebook-apply'),null);
+  assert.ok(next.doc.querySelector('.sd-notebook-regenerate'));
+});
+
+test('an attached image and Notebook plots share the same pre-upload dimension budget',async t=>{
+  const book=notebook('display(plots)');
+  book.cells[0].outputs=Array.from({length:14},(_,n)=>{
+    const bytes=Buffer.from(firstPlot,'base64');
+    bytes.writeUInt16LE(n+1,6);
+    return plot('image/gif',bytes.toString('base64'));
+  });
+  const env=ui(async()=>assert.fail('Unexpected chat request'),async()=>'',{saved:{uiLanguage:'en',webEnabled:false}});
+  await env.plugin.onload();
+  env.plugin.keys.deepseek='offline';
+  const view=env.plugin.factory({});
+  t.after(()=>view.onClose());
+  await view.onOpen();
+  view.notebookMode=true;
+  view.notebookClient=client(book);
+  const bytes=Buffer.from(firstPlot,'base64');
+  bytes.writeUInt16LE(4100,6);
+  await view.upload({name:'wide.gif',size:bytes.length,arrayBuffer:async()=>bytes});
+  view.input.value='compare all';
+  await view.send();
+  assert.equal(view.messages.length,0);
+  assert.equal(env.fileUploads.length,0);
+  assert.equal(view.input.value,'compare all');
+  assert.equal(view.pendingFiles.length,1);
+  assert.match(view.status.textContent,/4096/);
+});
+
+async function stageNotebookChange() {
+  const book = notebook('x = 1');
+  book.cells.push({...notebook('plot(x)').cells[0],id:'graph',outputs:[plot('image/gif',firstPlot)]});
+  const requests = [];
+  const chat = async (_key,messages,_signal,output,_http,options) => {
+    requests.push(structuredClone(messages));
+    if (requests.length === 1) {
+      options.onToolCalls([call('edit','stage_notebook_edits',{
+        baseHash:api.notebookHash(book),operations:[{type:'set_source',cellId:'base',source:'x = 2'}],done:true
+      })]);
+    } else output('OK');
+    return {...usage,prompt_tokens:10000};
+  };
+  const env = ui(chat,async()=>'',{saved:{uiLanguage:'en',webEnabled:false}});
+  await env.plugin.onload();env.plugin.keys.deepseek='fake';
+  const open = async app => {
+    const view = app.plugin.factory({});await view.onOpen();
+    view.notebookMode=true;
+    view.notebookClient={...client(book),applyPatch:async patch=>{
+      book.cells=api.validatePatch(book,patch).notebook.cells;
+      return structuredClone(book);
+    }};
+    return view;
+  };
+  const view = await open(env);
+  view.input.value='Update x';await view.send();
+  const reopen = async () => {
+    await view.onClose();
+    const app = ui(chat,async()=>'',{saved:env.saved.at(-1),conversationState:env.conversationState,keyState:{deepseek:'fake'}});
+    await app.plugin.onload();
+    return {env:app,view:await open(app)};
+  };
+  return {book,requests,env,view,reopen};
+}
+
+async function applyStagedChange(env,view) {
+  env.doc.querySelector('.sd-notebook-apply').click();
+  await until(()=>env.doc.querySelector('.sd-confirm .mod-cta'));
+  env.doc.querySelector('.sd-confirm .mod-cta').click();
+  await until(()=>!view.notebookOperationToken && !view.applyingNotebookPatch && view.session.entries.some(entry=>entry.notebookApplied));
+}
+
+test('applying a restored patch keeps a new draft and plot private through Do not send, then sends both once',async()=>{
+  const {book,requests,reopen}=await stageNotebookChange();
+  const {env,view}=await reopen();
+  view.notebookAttach.value='none';
+  book.cells[1].source='PRIVATE_DRAFT';
+  book.cells[1].outputs=[plot('image/png',secondPlot)];
+  await applyStagedChange(env,view);
+  assert.equal(book.cells[0].source,'x = 2');
+  assert.equal(env.fileUploads.length,0);
+  assert.doesNotMatch(JSON.stringify(view.messages),/PRIVATE_DRAFT|image\/png/);
+  assert.equal(view.notebookSnapshot.cells.graph.source,'plot(x)');
+  assert.equal(view.notebookSnapshot.cells.base.source,'x = 2');
+  view.input.value='Unrelated';await view.send();
+  assert.doesNotMatch(JSON.stringify(requests.at(-1)),/PRIVATE_DRAFT|image\/png/);
+  assert.equal(env.fileUploads.length,0);
+  view.notebookAttach.value='delta';view.input.value='Inspect chart';await view.send();
+  const parts=requests.at(-1).at(-1).content;
+  assert.equal(parts.filter(part=>part.type==='file').length,1);
+  const change=JSON.parse(parts[0].text.split('[Notebook delta')[1].split('\n')[1]);
+  assert.deepEqual(change.changed.map(cell=>cell.cellId),['graph']);
+  assert.equal(change.changed[0].source,'PRIVATE_DRAFT');
+  assert.equal(env.fileUploads.length,1);
+  assert.ok(!JSON.stringify(view.session).includes(secondPlot));
+  view.input.value='Next';await view.send();
+  assert.equal(env.fileUploads.length,1);
+  assert.equal(api.notebookDelta(book,view.notebookSnapshot).changed.length,0);
+  await view.onClose();
+});
+
+test('the same cell with a replacement plot remains pending after apply, reload and deletion',async()=>{
+  const {book,requests,env,view,reopen}=await stageNotebookChange();
+  book.cells[1].outputs=[plot('image/png',secondPlot)];
+  await applyStagedChange(env,view);
+  assert.equal(api.notebookDelta(book,view.notebookSnapshot).changed.length,1);
+  const restored=await reopen();
+  restored.view.input.value='Read chart';await restored.view.send();
+  assert.equal(restored.env.fileUploads.length,1);
+  const sent=requests.at(-1).at(-1).content;
+  assert.equal(sent.at(-1).file_id,restored.env.fileUploads[0].id);
+  assert.ok(!sent[0].text.includes('x = 2'));
+  await restored.view.deleteTurn(restored.view.session.entries.at(-1));
+  assert.ok(api.notebookDelta(book,restored.view.notebookSnapshot).changed.some(cell=>cell.cellId==='graph' && cell.figures?.length));
+  await restored.view.onClose();
+});
+
+test('applying after compression cannot turn a checkpoint into a received Notebook snapshot',async()=>{
+  const {book,env,view}=await stageNotebookChange();
+  await view.manualCompress();
+  assert.equal(view.notebookSnapshot,null);
+  book.cells[1].source='UNSENT_NOTE';
+  await applyStagedChange(env,view);
+  assert.equal(view.notebookSnapshot,null);
+  assert.ok(!JSON.stringify(view.messages).includes('UNSENT_NOTE'));
+  assert.equal(api.notebookDelta(book,view.notebookSnapshot).changed.length,2);
+  await view.onClose();
+});
+
+test('a pending archived pre-apply delta is excluded from send and history rebuild while prior sent content remains',async()=>{
+  for(const sent of [false,true]) {
+    const {book,env,view,reopen,requests}=await stageNotebookChange();
+    await applyStagedChange(env,view);
+    const event=view.session.entries.at(-1);
+    book.cells[1].source='LEGACY_MANUAL_CHANGE';
+    const delta={role:'user',content:api.notebookContext(api.notebookDelta(book,view.notebookSnapshot))+'\n\n[Notebook live state before applying edits]\nThese live edits must be preserved; the following receipt describes only the applied AI operations.'};
+    event.modelMessages.unshift(delta);
+    view.messages.splice(-1,0,delta);
+    if(sent) {
+      view.notebookAttach.value='none';view.input.value='Earlier';await view.send();
+    }
+    const restored=await reopen();
+    const archived=restored.view.session.entries.find(item=>item.notebookEvent);
+    assert.ok(archived.modelMessages[0].content.includes('LEGACY_MANUAL_CHANGE'));
+    assert.equal(JSON.stringify(require('./src/history').rebuildEntryMessages(restored.view.session.entries)).includes('LEGACY_MANUAL_CHANGE'),sent);
+    restored.view.notebookAttach.value='none';restored.view.input.value='Ordinary chat';await restored.view.send();
+    assert.equal(JSON.stringify(requests.at(-1)).includes('LEGACY_MANUAL_CHANGE'),sent);
+    await restored.view.onClose();
+  }
+});
+
 test('Notebook figures use native file blocks and a changed figure alone counts as a pending delta',async()=>{
   const values=[],book=notebook('display(plot)');
   book.cells[0].outputs=[plot('image/gif',firstPlot),plot('image/gif',firstPlot)];

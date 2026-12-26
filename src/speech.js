@@ -129,7 +129,7 @@ async function synthesizeSpeech(text, key, signal, http = request) {
 class SpeechControls {
   constructor(view, options = {}) {
     this.view = view;
-    this.environment = options.environment || view.input?.ownerDocument?.defaultView || globalThis;
+    this.environment = options.environment || view.input.ownerDocument.defaultView;
     this.transcribe = options.transcribe || transcribeAudio;
     this.synthesize = options.synthesize || synthesizeSpeech;
     this.generation = 0;
@@ -203,7 +203,7 @@ class SpeechControls {
       job.recorder.onstop = () => { void this.finishRecording(job, key); };
       job.recorder.start();
       this.setButton(this.recordButton, 'stopRecording', 'square');
-      job.timer = setTimeout(() => { if (job.recorder.state === 'recording') job.recorder.stop(); }, MAX_RECORDING_MS);
+      job.timer = env.setTimeout(() => { if (job.recorder.state === 'recording') job.recorder.stop(); }, MAX_RECORDING_MS);
     } catch (error) {
       job.stream?.getTracks().forEach(track => track.stop());
       if (!job.controller.signal.aborted) this.report(error, key);
@@ -211,7 +211,7 @@ class SpeechControls {
     }
   }
   async finishRecording(job, key) {
-    clearTimeout(job.timer);
+    this.environment.clearTimeout(job.timer);
     job.stream?.getTracks().forEach(track => track.stop());
     if (this.recording !== job || job.controller.signal.aborted) return;
     this.setButton(this.recordButton, 'recognizing', 'square');
@@ -241,7 +241,7 @@ class SpeechControls {
     const job = this.recording;
     this.recording = null;
     if (job) {
-      clearTimeout(job.timer);
+      this.environment.clearTimeout(job.timer);
       job.controller.abort();
       job.stream?.getTracks().forEach(track => track.stop());
       if (job.recorder?.state === 'recording') job.recorder.stop();

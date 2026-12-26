@@ -1,6 +1,38 @@
 const { publicWebUrl, safeWebText } = require('./web');
 const { translate } = require('./i18n');
 
+function publicLink(value) {
+  try { return publicWebUrl(value); } catch { return null; }
+}
+
+function sourceCollector(sources) {
+  const byPage = new Map();
+  return source => {
+    if (!source?.url) return;
+    const canonical = publicLink(source.url);
+    if (!canonical) return;
+    const index = byPage.get(canonical);
+    const title = typeof source.title === 'string' && source.title.trim() ? source.title : source.url;
+    const page = index === undefined ? {url:source.url,title} : sources[index];
+    const imageUrl = source.image_url && publicLink(source.image_url);
+    if (index === undefined) {
+      byPage.set(canonical,sources.length);
+      sources.push(page);
+    }
+    if (imageUrl && imageUrl !== canonical && !page.imageUrls?.includes(imageUrl)) {
+      sources[byPage.get(canonical)] = {...page,imageUrls:[...(page.imageUrls || []),imageUrl]};
+    }
+  };
+}
+
+function originalImages(source) {
+  return Array.isArray(source.imageUrls) ? [...new Set(source.imageUrls.map(publicLink).filter(url => url && url !== source.url))] : [];
+}
+
+function imageLabel(language, index, count) {
+  return translate('查看原图',language) + (count > 1 ? ' '+(index+1) : '');
+}
+
 function sourcesForDisplay(value,cache) {
   const sources = [], seen = new Set();
   for (const source of Array.isArray(value) ? value : []) {
@@ -9,8 +41,8 @@ function sourcesForDisplay(value,cache) {
     try { inputUrl = source.url; } catch { continue; }
     let record = cache.get(source);
     if (!record || record.inputUrl !== inputUrl) {
-      let url = null;
-      try { url = publicWebUrl(inputUrl); } catch {}
+      let url;
+      try { url = publicWebUrl(inputUrl); } catch { url = null; }
       record = {...record,inputUrl,url}; cache.set(source,record);
     }
     const url = record.url;
@@ -19,10 +51,15 @@ function sourcesForDisplay(value,cache) {
     seen.add(url);
     const suppliedTitle = source.title, inputTitle = typeof suppliedTitle === 'string' ? suppliedTitle : '';
     if (!record.display || record.inputTitle !== inputTitle || record.display.url !== url) {
-      if (record.inputTitle !== inputTitle) record.title = safeWebText(inputTitle).replace(/[\u0000-\u001f\u007f]/g,' ').trim();
+      if (record.inputTitle !== inputTitle) record.title = safeWebText(inputTitle).replace(/(?=\p{ASCII})\p{Cc}/gu,' ').trim();
       record.inputTitle = inputTitle;
       const title = record.title || url;
       if (!record.display || record.display.url !== url || record.display.title !== title) record.display = {url,title};
+    }
+    if (record.inputImages !== source.imageUrls || !record.display.images) {
+      record.inputImages = source.imageUrls;
+      record.images = originalImages(source);
+      record.display = {...record.display,images:record.images};
     }
     sources.push(record.display);
   }
@@ -51,7 +88,8 @@ class SourceList {
     const selection = this.document.getSelection?.();
     if (!selection || selection.isCollapsed || !selection.rangeCount) return false;
     for (let index = 0; index < selection.rangeCount; index++) {
-      try { if (selection.getRangeAt(index).intersectsNode(this.body)) return true; } catch {}
+      try { if (selection.getRangeAt(index).intersectsNode(this.body)) return true; }
+      catch { continue; }
     }
     return false;
   }
@@ -100,7 +138,8 @@ class SourceList {
       this.clearBody(!this.visible && this.details.open && !!this.sources.length);
       return;
     }
-    const unchanged = this.renderedSources?.length === this.sources.length && this.sources.every((source,index) => source.url === this.renderedSources[index].url && source.title === this.renderedSources[index].title);
+    const unchanged = this.renderedLanguage === language && this.renderedSources?.length === this.sources.length &&
+      this.sources.every((source,index) => source === this.renderedSources[index]);
     if (unchanged) { this.restoreHeight(); return; }
     if (this.selected()) { this.watchSelection(); return; }
     this.unwatchSelection();
@@ -115,6 +154,17 @@ class SourceList {
         nodes = {item,link}; this.linkNodes.set(source.url,nodes);
       }
       if (nodes.link.textContent !== source.title) nodes.link.textContent = source.title;
+      if (nodes.images !== source.images || nodes.language !== language) {
+        while (nodes.link.nextSibling) nodes.link.nextSibling.remove();
+        source.images.forEach((url,index) => {
+          const link = this.document.createElement('a');
+          link.className = 'external-link'; link.href = url; link.title = url;
+          link.target = '_blank'; link.rel = 'noopener noreferrer';
+          link.textContent = imageLabel(language,index,source.images.length);
+          nodes.item.append(' · ',link);
+        });
+        nodes.images = source.images; nodes.language = language;
+      }
       if (nodes.item === current) current = current.nextSibling;
       else list.insertBefore(nodes.item,current);
       wanted.add(source.url);
@@ -122,7 +172,7 @@ class SourceList {
     while (current) { const next = current.nextSibling; current.remove(); current = next; }
     for (const url of this.linkNodes.keys()) if (!wanted.has(url)) this.linkNodes.delete(url);
     if (this.list !== list) this.body.replaceChildren(list);
-    this.list = list; this.renderedSources = this.sources; this.restoreHeight();
+    this.list = list; this.renderedSources = this.sources; this.renderedLanguage = language; this.restoreHeight();
   }
 
   setVisible(value) {
@@ -139,4 +189,4 @@ class SourceList {
   }
 }
 
-module.exports = { SourceList };
+module.exports = { SourceList, sourceCollector, originalImages, imageLabel };

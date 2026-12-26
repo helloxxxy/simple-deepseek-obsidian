@@ -14,6 +14,29 @@ function fixture(sources = [{url:'https://example.com/docs',title:'Official docs
   return {dom,document,details,body,summary,current,list,toggle,selectLink,clearSelection};
 }
 
+test('image search links stay folded and group original images by source page without loading them',()=>{
+  const { sourceCollector }=require('./src/source-list');
+  const sources=[],page={title:'Charts',url:'https://example.org/chart'};
+  const addSource=sourceCollector(sources); addSource(page);
+  const f=fixture(sources);
+  try {
+    for(const image_url of ['https://img.example.org/a','https://img.example.org/a','data:image/png;base64,AAAA','https://img.example.org/b','http://localhost/private']) addSource({...page,image_url});
+    f.list.refresh(); assert.equal(f.body.childNodes.length,0); assert.equal(f.summary.textContent,'Retrieved pages (1)');
+    f.toggle(true);
+    assert.equal(f.body.querySelectorAll('img').length,0);
+    assert.equal(f.body.querySelectorAll('li').length,1);
+    assert.deepEqual([...f.body.querySelectorAll('a')].map(a=>a.textContent),['Charts','Original image 1','Original image 2']);
+    const link=f.body.querySelector('a');
+    f.current.language='zh'; f.list.refresh();
+    assert.equal(f.body.querySelector('a'),link); assert.match(f.body.textContent,/查看原图 2/);
+    addSource({...page,image_url:'https://img.example.org/c'}); f.list.refresh();
+    assert.equal(f.body.querySelectorAll('a').length,4);
+    assert.equal(f.body.lastElementChild.lastElementChild.lastElementChild.href,'https://img.example.org/c');
+    f.current.sources=[{...page,imageUrls:['javascript:danger()','https://example.com/?key=secret']}];f.list.refresh();
+    assert.equal(f.body.querySelectorAll('a').length,1);
+  } finally {f.list.dispose();f.dom.window.close();}
+});
+
 test('restored source lists start collapsed and do not create link DOM before opening',()=>{
   const f=fixture();assert.equal(f.details.open,false);assert.equal(f.details.hidden,false);assert.equal(f.summary.textContent,'Retrieved pages (1)');
   assert.equal(f.body.childNodes.length,0);f.list.refresh();assert.equal(f.body.childNodes.length,0);

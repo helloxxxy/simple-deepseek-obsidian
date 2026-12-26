@@ -316,6 +316,13 @@ test('confirmation restores pending composer focus when the Obsidian window beco
   assert.equal(view.pendingComposerFocus,false);assert.equal(env.doc.activeElement,view.input);
   await view.onClose();
 });
+function setPreviewOpen(view, open) {
+  const details = view.notebookPreview;
+  if (details.open === open) return Promise.resolve();
+  const toggled = new Promise(resolve => details.addEventListener('toggle', resolve, {once:true}));
+  details.open = open;
+  return toggled;
+}
 test('Notebook UI starts local Jupyter, previews RTC cells and opens the exact notebook in default browser',async()=>{
   let started, connection, fake, stopped=0;
   class FakeRtcClient {
@@ -332,8 +339,7 @@ test('Notebook UI starts local Jupyter, previews RTC cells and opens the exact n
   await env.plugin.onload();const view=env.plugin.factory({});await view.onOpen();view.notebookMode=true;
   await view.connectNotebook();
   assert.equal(view.notebookPreview.open,false);
-  view.notebookPreview.open=true;
-  await new Promise(resolve=>setTimeout(resolve,0));
+  await setPreviewOpen(view,true);
   assert.equal(started.executablePath,executablePath);assert.equal(started.notebookFilePath,notebookFilePath);
   assert.equal(connection.notebookPath,'answer.ipynb');assert.equal(env.keyState.jupyterRoot,'C:/test/notebooks');
   assert.deepEqual(env.opened,['http://127.0.0.1:19002/lab/tree/answer.ipynb?token=test-token']);
@@ -348,7 +354,9 @@ test('Notebook UI starts local Jupyter, previews RTC cells and opens the exact n
 test('Notebook run restores composer focus after disabling its clicked button',async()=>{
   const env=ui(async()=>{},async()=>{});await env.plugin.onload();const view=env.plugin.factory({});await view.onOpen();
   const notebook={cells:[]};view.notebookClient={runAll:async()=>notebook,read:()=>notebook,close:()=>{}};
+  view.toggleNotebookMode();
   env.doc.hasFocus=()=>true;view.runAllButton.focus();
+  assert.equal(env.doc.activeElement,view.runAllButton);
   await view.runNotebookAll();
   assert.equal(env.doc.activeElement,view.input);
   await view.onClose();
@@ -732,7 +740,7 @@ test('compact composer omits speed controls and keeps lightweight text updates',
 
 test('smooth UI: native snapshot can finish while newer frame text stays visible',async()=>{
  let release;const {plugin}=ui(async()=>{},async()=>'',{render:async()=>new Promise(r=>release=r)});await plugin.onload();const view=plugin.factory({});await view.onOpen();
- const row=view.row('DeepSeek');clearTimeout(row.timer);row.timer=null;row.streaming=true;
+ const row=view.row('DeepSeek');row.body.ownerDocument.defaultView.clearTimeout(row.timer);row.timer=null;row.streaming=true;
  view.revealDelta(row,'first\n\nnext');const pending=view.render(row);await Promise.resolve();
  view.revealDelta(row,' added');release();await pending;
  assert.equal(row.body.textContent,'first\n\nnext added');assert.equal(row.tailText.data,' added');await view.onClose();
@@ -746,11 +754,28 @@ test('incremental pacing sends only newly visible text instead of reallocating e
   pacer=new TextPacer({incremental:true,getRate:()=>0,signal:signal(),onFrame:chunk=>{frames.push(chunk);if(frames.length===1)pacer.push(' world');else pacer.finish();}});
   pacer.push('hello');await pacer.run();assert.deepEqual(frames,['hello',' world']);
 });
-test('streaming Markdown snapshots are throttled to one second while text appears immediately',async()=>{
-  const {plugin}=ui(async()=>{},async()=> '');await plugin.onload();const view=plugin.factory({});await view.onOpen();
-  const row=view.row('DeepSeek');clearTimeout(row.timer);row.timer=null;row.streaming=true;view.revealDelta(row,'visible now');
-  assert.equal(row.body.textContent,'visible now');assert.equal(row.timer._idleTimeout,1000);
-  await view.render(row);assert.equal(row.body.textContent,'visible now');await view.onClose();
+test('streaming Markdown snapshots are throttled to one second while text appears immediately',async t=>{
+  const {plugin,dom}=ui(async()=>{},async()=> '');
+  await plugin.onload();
+  const view=plugin.factory({});
+  await view.onOpen();
+  t.after(()=>view.onClose());
+  const row=view.row('DeepSeek');
+  const win=dom.window;
+  win.clearTimeout(row.timer);
+  row.timer=null;row.streaming=true;
+  const schedule=win.setTimeout,delays=new Map();
+  t.mock.method(win,'setTimeout',function(callback,delay) {
+    assert.ok(this===win);
+    const id=schedule.call(this,callback,delay);
+    delays.set(id,delay);
+    return id;
+  });
+  view.revealDelta(row,'visible now');
+  assert.equal(row.body.textContent,'visible now');
+  assert.equal(delays.get(row.timer),1000);
+  await view.render(row);
+  assert.equal(row.body.textContent,'visible now');
 });
 test('long Markdown keeps identical chunk boundaries with linear-time token counting',async()=>{
   const text=(('α🙂abc').repeat(2500)+'\n\n').repeat(4)+'```text\n'+('x'.repeat(2000))+'\n```\n\n';
@@ -786,7 +811,7 @@ test('smooth UI: timed pacing updates text and stops promptly without animation-
 
 test('stream tail: appends within final paragraph without a separate block',async()=>{
  const {plugin}=ui(async()=>{},async()=> '');await plugin.onload();const view=plugin.factory({});await view.onOpen();
- const row=view.row('DeepSeek');clearTimeout(row.timer);row.timer=null;row.streaming=true;
+ const row=view.row('DeepSeek');row.body.ownerDocument.defaultView.clearTimeout(row.timer);row.timer=null;row.streaming=true;
  view.revealDelta(row,'hello');await view.render(row);view.revealDelta(row,' world');
  assert.equal(row.tail.tagName,'SPAN');assert.equal(row.tail.parentElement.tagName,'P');
  assert.equal(row.body.children.length,1);assert.equal(row.body.querySelector('p').textContent,'hello world');
@@ -1102,22 +1127,22 @@ test('collapsed live Notebook preview reads no cell text or outputs and schedule
   const env=ui(async()=>{},async()=>'',{saved:{uiLanguage:'en'},notebookApi:{...api,safeNotebook:value=>{projections++;return api.safeNotebook(value);}}});await env.plugin.onload();const view=env.plugin.factory({});await view.onOpen();view.notebookClient={read:()=>notebook,close(){}};view.notebookPreview.hidden=false;
   for(let index=0;index<20;index++)view.scheduleNotebookPreview(notebook);
   assert.equal(view.notebookPreview.open,false);assert.equal(sources,0);assert.equal(outputs,0);assert.equal(projections,0);assert.equal(view.notebookPreviewTimer,null);assert.equal(view.notebookPreviewBody.childNodes.length,0);assert.equal(view.notebookPreviewCells.size,0);assert.match(view.notebookPreviewTitle.textContent,/100 cells/);
-  view.notebookPreview.open=true;await new Promise(resolve=>setTimeout(resolve,0));assert.equal(projections,1);assert.equal(sources,100);assert.equal(outputs,100);assert.equal(view.notebookPreviewBody.querySelectorAll('details').length,100);assert.equal(view.notebookPreviewBody.querySelector('details').open,true);
+  await setPreviewOpen(view,true);assert.equal(projections,1);assert.equal(sources,100);assert.equal(outputs,100);assert.equal(view.notebookPreviewBody.querySelectorAll('details').length,100);assert.equal(view.notebookPreviewBody.querySelector('details').open,true);
   await view.onClose();assert.equal(view.notebookPreviewCells.size,0);assert.equal(view.notebookPreviewOpenIds.size,0);assert.equal(view.notebookPreviewToggleListener,null);
 });
 
 test('live Notebook preview reuses cell and source nodes through output edits moves and deliberate collapse',async()=>{
   const env=ui(async()=>{},async()=>'',{saved:{uiLanguage:'en'}});await env.plugin.onload();const view=env.plugin.factory({});await view.onOpen();const notebook={cells:[{id:'first',cell_type:'code',source:'value = 1\nprint(value)',execution_count:1,outputs:[{output_type:'stream',name:'stdout',text:'1\n'}]},{id:'second',cell_type:'markdown',source:'# Original',outputs:[]},{id:'third',cell_type:'raw',source:'plain',outputs:[]}]};
-  view.notebookPreview.hidden=false;view.renderNotebookPreview(notebook);view.notebookPreview.open=true;await new Promise(resolve=>setTimeout(resolve,0));const first=view.notebookPreviewCells.get('first'),second=view.notebookPreviewCells.get('second'),source=first.sourceNode,sourceText=source.firstChild,output=first.outputNodes[0];view.notebookPreviewBody.scrollTop=60;
+  view.notebookPreview.hidden=false;view.renderNotebookPreview(notebook);await setPreviewOpen(view,true);const first=view.notebookPreviewCells.get('first'),second=view.notebookPreviewCells.get('second'),source=first.sourceNode,sourceText=source.firstChild,output=first.outputNodes[0];view.notebookPreviewBody.scrollTop=60;
   notebook.cells[0].execution_count=2;notebook.cells[0].outputs[0].text='2\n';notebook.cells[1].source='# Updated';view.renderNotebookPreview(notebook);
   assert.equal(view.notebookPreviewCells.get('first'),first);assert.equal(first.sourceNode,source);assert.equal(source.firstChild,sourceText);assert.equal(first.outputNodes[0],output);assert.equal(output.textContent,'2\n');assert.equal(view.notebookPreviewCells.get('second'),second);assert.equal(second.body.childNodes.length,0);assert.match(second.summary.textContent,/# Updated/);
   notebook.cells=[notebook.cells[2],notebook.cells[0],notebook.cells[1]];view.renderNotebookPreview(notebook);assert.deepEqual([...view.notebookPreviewBody.querySelectorAll('details')].map(node=>node.dataset.cellId),['third','first','second']);assert.equal(first.sourceNode,source);assert.match(first.summary.textContent,/^2\. code \[2\]/);assert.equal(view.notebookPreviewBody.scrollTop,60);
   first.item.open=false;first.item.dispatchEvent(new env.dom.window.Event('toggle'));view.renderNotebookPreview(notebook);assert.equal(first.item.open,false);assert.equal(first.body.childNodes.length,0);assert.equal(view.notebookPreviewBody.querySelector('details[open]'),null);
-  view.notebookPreview.open=false;await new Promise(resolve=>setTimeout(resolve,0));assert.equal(view.notebookPreviewBody.childNodes.length,0);assert.equal(view.notebookPreviewCells.size,0);view.notebookPreview.open=true;await new Promise(resolve=>setTimeout(resolve,0));assert.equal(view.notebookPreviewBody.querySelector('details[open]'),null);await view.onClose();
+  await setPreviewOpen(view,false);assert.equal(view.notebookPreviewBody.childNodes.length,0);assert.equal(view.notebookPreviewCells.size,0);await setPreviewOpen(view,true);assert.equal(view.notebookPreviewBody.querySelector('details[open]'),null);await view.onClose();
 });
 
 test('live Notebook preview defers selected source changes and collapse then applies only the latest filtered state',async()=>{
-  const env=ui(async()=>{},async()=>'',{saved:{uiLanguage:'en'}});await env.plugin.onload();const view=env.plugin.factory({});await view.onOpen();let notebook={cells:[{id:'one',cell_type:'code',source:'selected original\nnext',outputs:[]}]};view.notebookClient={read:()=>notebook,close(){}};view.notebookPreview.hidden=false;view.renderNotebookPreview(notebook);view.notebookPreview.open=true;await new Promise(resolve=>setTimeout(resolve,0));const state=view.notebookPreviewCells.get('one'),pre=state.sourceNode,range=env.doc.createRange(),selection=env.doc.getSelection();range.setStart(pre.firstChild,0);range.setEnd(pre.firstChild,8);selection.addRange(range);
+  const env=ui(async()=>{},async()=>'',{saved:{uiLanguage:'en'}});await env.plugin.onload();const view=env.plugin.factory({});await view.onOpen();let notebook={cells:[{id:'one',cell_type:'code',source:'selected original\nnext',outputs:[]}]};view.notebookClient={read:()=>notebook,close(){}};view.notebookPreview.hidden=false;view.renderNotebookPreview(notebook);await setPreviewOpen(view,true);const state=view.notebookPreviewCells.get('one'),pre=state.sourceNode,range=env.doc.createRange(),selection=env.doc.getSelection();range.setStart(pre.firstChild,0);range.setEnd(pre.firstChild,8);selection.addRange(range);
   notebook={cells:[{id:'one',cell_type:'code',source:'intermediate\n',outputs:[]}]};view.renderNotebookPreview(notebook);notebook={cells:[{id:'one',cell_type:'code',source:'final text\nimage = "data:image/png;base64,QUJDRA=="',outputs:[{output_type:'display_data',data:{'text/plain':'safe result','image/png':'A'.repeat(1000)}}]}]};view.renderNotebookPreview(notebook);
   assert.equal(view.notebookPreviewSelectionDeferred,true);assert.equal(state.sourceNode,pre);assert.equal(selection.toString(),'selected');assert.equal(pre.textContent,'selected original\nnext');selection.removeAllRanges();env.doc.dispatchEvent(new env.dom.window.Event('selectionchange'));
   assert.equal(view.notebookPreviewCells.get('one'),state);assert.equal(state.sourceNode,pre);assert.match(pre.textContent,/final text/);assert.ok(!view.notebookPreviewBody.textContent.includes('intermediate'));assert.ok(!view.notebookPreviewBody.textContent.includes('data:image/'));assert.ok(!view.notebookPreviewBody.textContent.includes('image/png'));assert.match(view.notebookPreviewBody.textContent,/safe result/);
@@ -1125,7 +1150,7 @@ test('live Notebook preview defers selected source changes and collapse then app
 });
 
 test('live Notebook preview disconnect releases selected DOM cell listeners and cached state',async()=>{
-  const env=ui(async()=>{},async()=>'',{saved:{uiLanguage:'en'}});await env.plugin.onload();const view=env.plugin.factory({});await view.onOpen();const notebook={cells:[{id:'one',cell_type:'code',source:'selected source',outputs:[]}]};let closes=0;view.notebookClient={read:()=>notebook,close(){closes++;}};view.notebookPreview.hidden=false;view.renderNotebookPreview(notebook);view.notebookPreview.open=true;await new Promise(resolve=>setTimeout(resolve,0));const state=view.notebookPreviewCells.get('one'),range=env.doc.createRange(),selection=env.doc.getSelection();range.selectNodeContents(state.sourceNode);selection.addRange(range);view.notebookPreview.open=false;view.notebookPreview.dispatchEvent(new env.dom.window.Event('toggle'));assert.equal(view.notebookPreviewSelectionDeferred,true);
+  const env=ui(async()=>{},async()=>'',{saved:{uiLanguage:'en'}});await env.plugin.onload();const view=env.plugin.factory({});await view.onOpen();const notebook={cells:[{id:'one',cell_type:'code',source:'selected source',outputs:[]}]};let closes=0;view.notebookClient={read:()=>notebook,close(){closes++;}};view.notebookPreview.hidden=false;view.renderNotebookPreview(notebook);await setPreviewOpen(view,true);const state=view.notebookPreviewCells.get('one'),range=env.doc.createRange(),selection=env.doc.getSelection();range.selectNodeContents(state.sourceNode);selection.addRange(range);view.notebookPreview.open=false;view.notebookPreview.dispatchEvent(new env.dom.window.Event('toggle'));assert.equal(view.notebookPreviewSelectionDeferred,true);
   await view.disconnectNotebook();assert.equal(closes,1);assert.equal(view.notebookLatest,null);assert.equal(view.notebookPreviewCells.size,0);assert.equal(view.notebookPreviewOpenIds.size,0);assert.equal(view.notebookPreviewBody.childNodes.length,0);assert.equal(view.notebookPreviewSelectionDeferred,false);assert.equal(view.notebookPreviewInitialized,false);state.item.open=true;state.item.dispatchEvent(new env.dom.window.Event('toggle'));view.scheduleNotebookPreview(notebook);assert.equal(view.notebookLatest,null);assert.equal(view.notebookPreviewTimer,null);selection.removeAllRanges();env.doc.dispatchEvent(new env.dom.window.Event('selectionchange'));assert.equal(view.notebookPreviewBody.childNodes.length,0);await view.onClose();assert.equal(closes,1);
 });
 test('range UI: separate endpoint panes retain titles and independent text previews',async()=>{
@@ -1225,6 +1250,58 @@ test('confirmed Notebook application locks conversation actions until the verifi
   const active=env.plugin.activeConversationId;assert.equal(view.applyingNotebookPatch,true);assert.equal(view.clearButton.disabled,true);assert.equal(view.conversationSelect.disabled,true);
   await view.newConversation();await view.clear();view.input.value='Keep this draft';await view.send();assert.equal(generations,0);assert.equal(env.plugin.activeConversationId,active);assert.equal(view.input.value,'Keep this draft');
   complete();await new Promise(setImmediate);await new Promise(setImmediate);assert.equal(view.applyingNotebookPatch,false);assert.equal(view.clearButton.disabled,false);assert.equal(env.plugin.session.messages.at(-1).role,'user');assert.ok(state.entry.replyId);await view.onClose();
+});
+
+test('native Flash image sources stay collapsed, copy as links and survive reopening',async()=>{
+  const url='https://example.com/paper',image_url='https://img.example.org/diagram.png';
+  const call={kind:'deep_image_search',type:'deepseek_web_search',action:{type:'search',queries:[]},sources:[{url,title:'Diagram',image_url}]};
+  const env=ui(async(k,m,signal,write,unused,o)=>{
+    o.onServerToolEvent({type:'call_completed',step:0,call});
+    o.onServerToolCalls([{index:0,calls:[call]}]);
+    write('An example.');
+  },async()=>'',{saved:{uiLanguage:'en',webEnabled:true},webHttp:async()=>assert.fail('Native search must not trigger standalone search')});
+  const checkLinks=(state)=>{
+    const box=state.doc.querySelector('.sd-sources:not([hidden])');
+    assert.equal(box.open,false);assert.equal(box.querySelector('a'),null);
+    box.open=true;box.dispatchEvent(new state.dom.window.Event('toggle'));
+    assert.deepEqual([...box.querySelectorAll('a')].map(a=>a.href),[url,image_url]);
+    assert.equal(box.querySelector('img'),null);
+    assert.equal(state.plugin.session.entries[1].sources.length,1);
+  };
+  await env.plugin.onload();env.plugin.keys.deepseek='fake';const view=env.plugin.factory({});await view.onOpen();
+  view.input.value='Find the source of this diagram.';await view.send();
+  checkLinks(env);
+  assert.equal(env.plugin.session.messages.at(-1).server_tool_calls[0].calls[0].sources[0].image_url,image_url);
+  [...view.rows].at(-1).element.querySelector('button.sd-icon-button').click();
+  assert.ok(env.copies.at(-1).includes('[Original image](<'+image_url+'>)'));
+  assert.ok(!env.copies.at(-1).includes('!['));
+  await view.onClose();
+  const next=ui(async()=>{},async()=>'',{saved:env.saved.at(-1),conversationState:env.conversationState});
+  await next.plugin.onload();const reopened=next.plugin.factory({});await reopened.onOpen();
+  checkLinks(next);await reopened.onClose();
+});
+
+test('Pro image search uses the existing toggle and only keeps public originals',async()=>{
+  const seen=[],request={type:'text_to_image',query:'optical diagram'};
+  const env=ui(async(k,m,s,d,h,o)=>{
+    if(!seen.length) {
+      assert.ok(o.tools.some(tool=>tool.function?.name==='search_web'));
+      o.onToolCalls([{type:'function',id:'diagram',function:{name:'search_web',arguments:JSON.stringify(request)}}]);
+    } else {
+      if(m.at(-1).role==='tool') assert.equal(JSON.parse(m.at(-1).content).results[0].image_url,'https://img.example.org/chart.png');
+      else assert.equal(o.tools.length,0);
+      d('Answer');
+    }
+  },async()=>'',{saved:{model:'deepseek-v4-pro',uiLanguage:'en',webEnabled:true},webHttp:async(url,options)=>{
+    seen.push(JSON.parse(options.body));return Buffer.from(JSON.stringify({type:request.type,results:[{url:'https://example.org/page',title:'Chart',image:{originurl:'https://img.example.org/chart.png',url:'https://example.org/ephemeral'},content:[],summary:'Chart'}]}));
+  }});
+  await env.plugin.onload();env.plugin.keys.deepseek='fake';const view=env.plugin.factory({});await view.onOpen();
+  view.input.value='Find pictures of an optical setup';await view.send();
+  assert.deepEqual(seen,[request]);assert.equal(env.plugin.session.entries[1].sources[0].imageUrls[0],'https://img.example.org/chart.png');
+  assert.doesNotMatch(JSON.stringify(env.plugin.session),/ephemeral/);
+  view.searchFetchToggle.checked=false;view.searchFetchToggle.dispatchEvent(new env.dom.window.Event('change'));
+  view.input.value='Explain the chart offline';await view.send();
+  assert.equal(env.plugin.session.messages.at(-1).content,'Answer');assert.equal(seen.length,1);await view.onClose();
 });
 
 test('source labels escape webpage markup instead of allowing it to load an image',async()=>{
@@ -1442,7 +1519,12 @@ test('Notebook review rebases independent-cell and disjoint same-cell edits whil
   for(const edit of ['other-cell','same-cell']){
     const {env,view,state,api,entry}=await completedNotebookUi();const originalPatch=structuredClone(entry.notebookPatch);if(edit==='other-cell')state.actual.cells[1].source='My independent manual note';else state.actual.cells[0].source=state.actual.cells[0].source.replace('"old"','"manual"');const liveHash=api.notebookHash(state.actual);
     env.doc.querySelector('.sd-notebook-apply').click();await uiEventually(()=>env.doc.querySelector('.sd-confirm'));assert.match(env.doc.querySelector('.sd-confirm').textContent,/preserved|Preserved/);assert.equal(state.applied,0);env.doc.querySelector('.sd-confirm .mod-cta').click();await uiEventually(()=>state.applied===1&&!view.applyingNotebookPatch);
-    assert.equal(state.patch.baseHash,liveHash);assert.match(state.actual.cells[0].source,/rate = 0\.01/);if(edit==='other-cell')assert.equal(state.actual.cells[1].source,'My independent manual note');else assert.match(state.actual.cells[0].source,/label = "manual"/);assert.deepEqual(entry.notebookPatch,originalPatch);assert.equal(entry.notebookApplied,true);const receipt=JSON.parse(view.session.messages.at(-1).content.split('\n')[1]);assert.equal(receipt.rebasedFrom,originalPatch.baseHash);assert.equal(receipt.verified,true);assert.ok(view.session.messages.some(message=>message.content.includes('[Notebook live state before applying edits]')));await view.onClose();
+    assert.equal(state.patch.baseHash,liveHash);assert.match(state.actual.cells[0].source,/rate = 0\.01/);if(edit==='other-cell')assert.equal(state.actual.cells[1].source,'My independent manual note');else assert.match(state.actual.cells[0].source,/label = "manual"/);assert.deepEqual(entry.notebookPatch,originalPatch);assert.equal(entry.notebookApplied,true);const receipt=JSON.parse(view.session.messages.at(-1).content.split('\n')[1]);assert.equal(receipt.rebasedFrom,originalPatch.baseHash);assert.equal(receipt.verified,true);
+    assert.doesNotMatch(JSON.stringify(view.session.messages),/My independent manual note|Notebook live state before applying edits|label = \\"manual\\"/);
+    const pending=api.notebookDelta(state.actual,view.notebookSnapshot);
+    assert.equal(pending.changed.length,1);
+    assert.equal(pending.changed[0].cellId,edit==='other-cell'?'notes':'calc');
+    await view.onClose();
   }
 });
 

@@ -28,7 +28,9 @@
 
 ## 配置
 
-在 **Keys and model settings**（密钥与模型设置）中填写 DeepSeek API Key，使用「文件转 Markdown」时另填 MinerU Token。默认模型是 `deepseek-flash`，名称可修改，思考强度默认低。
+聊天需要 DeepSeek 账户和 API 密钥。DeepSeek 按用量计费，包括模型 token、文档解析和语音服务。「文件转 Markdown」需要单独的 MinerU 账户和 Token，使用该账户的解析额度。[DeepSeek 计费说明](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) · [MinerU 接口说明](https://mineru.net/apiManage/docs)
+
+在 **Keys and model settings**（密钥与模型设置）中填写密钥。默认模型是 `deepseek-flash`，名称可修改，思考强度默认低。
 
 修改模型后，下一次请求生效。插件会读取模型提供的上下文长度、输出上限和思考强度选项。图片和文件问答请使用 DeepSeek Flash。
 
@@ -36,11 +38,19 @@
 
 可直接粘贴 HTTP 或 HTTPS 链接，写成 `@[https://example.com/page]`，也可让模型搜索。**Search / Fetch** 默认开启，开关从下一条消息起生效。网页来源显示在回复下方。Flash 普通对话使用 DeepSeek 内置联网工具，搜索和回答产生的模型 token 按用量计费。启用 Notebook 工具或选用 DeepSeek Pro 等模型时，插件使用独立 Search 和 Fetch 接口，按成功请求次数另行计费。[DeepSeek 计费说明](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)
 
+查找示意图或照片时，展开「已检索网页」，有公开原图链接的结果可点击「查看原图」。Flash 普通对话可根据已附加的图片搜索。启用 Notebook 工具或使用 Pro 时，可以描述想找的图片，或提供公开的图片网址以图搜图。来源列表只显示链接，不自动加载缩略图。[DeepSeek 图片搜索](https://api-docs.deepseek.com/zh-cn/guides/search/)
+
 ## 图片、文件与语音
 
 附件在点击「发送」后上传到 DeepSeek，并通过文件 ID 加入对话。PDF、Word 和 PowerPoint 使用包含文字与检测到的插图的版面解析。解析可能遗漏插图，需要核对某张图时可单独上传该图。聊天上传的文件独立于本地文献库保存。[DeepSeek 文件解析](https://api-docs.deepseek.com/guides/document_parsing/)
 
-上传文件的有效期为 30 天，对话保存文件 ID、名称、哈希和过期时间。聊天附件过期或不可用时，请重新附加原文件。对于 Notebook 输出图片，如果已连接的笔记本里仍有相同图片，且开启了增量或全量反馈，插件可自动重新上传。更换 DeepSeek 账户也可能使历史文件不可用。本地会话存档排除上传文件字节和 Base64 数据。
+DeepSeek 每次请求最多可引用 20 份需解析的文档，计入仍在上下文中的历史引用。同一文件引用多次会分别计数。解析后的文本合计上限为 8 MiB，由 DeepSeek 检查。[文档限制](https://api-docs.deepseek.com/guides/document_parsing/)
+
+单个图片文件最多 64 MiB，每次请求最多 600 张、合计 200 MiB。单边最长 8192 像素，达到 15 张时，每张图片的单边上限降至 4096 像素。插件会检查已知尺寸，计入 Notebook 输出图和当前上下文中的历史图片。文档解析产生的插图、旧会话中缺失的尺寸由 DeepSeek 检查。[图片限制](https://api-docs.deepseek.com/zh-cn/guides/vision/)
+
+上传文件的有效期为 30 天，更换 DeepSeek 账户也可能使历史附件不可用。发送或压缩时，如果插件列出失效附件，可以重新附加原件，或从后续请求中移除这些引用，然后重试。原有消息和回复仍保留在存档中。启用 Notebook 增量或全量反馈时，插件可从已连接的笔记本中自动重新上传内容相同的输出图片。
+
+对话保存文件 ID、名称、哈希和过期时间。本地存档排除上传文件的原始字节和 Base64 数据。
 
 点击麦克风开始录音，再次点击后将语音转写到输入框，编辑后即可发送。录音最长 120 秒。回复旁的朗读按钮用于播放正文，再次点击即可停止。录音和合成音频仅在内存中暂存。[DeepSeek 语音输入](https://api-docs.deepseek.com/guides/asr/)、[DeepSeek 语音输出](https://api-docs.deepseek.com/guides/tts/)
 
@@ -108,7 +118,7 @@ python -m pip install jupyterlab jupyter-collaboration ipykernel
 
 ## 隐私与存储
 
-- API 密钥和各电脑自己的路径使用操作系统账户的安全存储加密，保存在笔记库之外，不写入共享的 `.obsidian` 配置。
+- API 密钥和各电脑自己的路径使用操作系统账户的安全存储加密，保存在笔记库之外，不写入共享的 `.obsidian` 配置。在 Windows 上，插件启动时会调用 PowerShell，将本地密钥目录的访问权限限定为当前用户。
 - 对话原文、思考、隐藏引用、原始工具交互及可恢复的 Notebook 任务（含单元格源码与过滤后的文字输出）以**明文 JSON** 保存在 `<笔记库>/.obsidian/plugins/simple-deepseek/conversations/`，会随笔记库同步。清空会话会将文件移入系统回收站；还原文件并重载插件即可恢复。
 - 共享设置、对话名称和轻量会话索引保存在 `data.json`。启动时只恢复当前会话，其他历史在选择时加载；重命名对话不改变 JSON 文件名。
 - 保存时如果发现会话文件已被外部修改，当前内容会另存为本地副本，外部文件保留；此检查针对已经同步到这台电脑的变化。

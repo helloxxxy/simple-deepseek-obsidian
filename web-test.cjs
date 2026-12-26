@@ -15,9 +15,173 @@ test('web deduplication reads text parts alongside native files and observes in-
 const retrievedAt = '2026-10-17T14:14:10.932Z';
 const make = options => new WebReferences({ key: 'sk-test-key', now: () => Date.parse(retrievedAt), ...options });
 
+const fetchInput = id => ({name:'fetch_page',arguments:{url:'https://example.com/'+id}});
+const tick = () => new Promise(resolve=>setImmediate(resolve));
+
+test('duplicates farther apart than the response cache still share one transfer in the same batch',async()=>{
+  const requested=[];
+  const web=make({http:async (_url,{body})=>{
+    const {url}=JSON.parse(body);
+    requested.push(url);
+    return bytes({content:'Page '+url});
+  }});
+  const batch=web.prepareBatch(['a','b','c','d','e','a#section'].map(fetchInput));
+  try {
+    const results=[];
+    for (let i=0;i<6;i++) results.push(JSON.parse(await batch.execute(i)));
+    assert.equal(requested.length,5);
+    assert.equal(results.at(-1).already_in_context,true);
+    assert.equal(results.at(-1).hash,results[0].hash);
+  } finally { batch.close(); }
+});
+
+test('standalone web batch prefetches at most four requests, preserving source and selection order',async()=>{
+  const finished=new Map(),selections=[],references=[];
+  let active=0,peak=0,openSelectors=0;
+  const web=make({
+    http:async (_url,{body})=>{
+      const input=JSON.parse(body);
+      const id=input.query || input.url.split('/').pop();
+      active++; peak=Math.max(peak,active);
+      await new Promise(resolve=>finished.set(id,resolve));
+      active--;
+      const source={url:'https://example.com/'+id,content:'page '+id};
+      return bytes(input.query ? {results:[source]} : source);
+    },
+    selectText:async text=>{
+      assert.equal(openSelectors++,0);
+      selections.push(text);
+      await tick();
+      openSelectors--;
+      return text;
+    },
+    onReference:ref=>references.push(ref.content)
+  });
+  const calls=Array.from({length:7},(_,i)=>fetchInput(i));
+  calls[1]={name:'search_web',arguments:'{"query":"1"}'};
+  const batch=web.prepareBatch(calls);
+  assert.equal(finished.size,0);
+  const first=batch.execute(0);
+  await tick();
+  assert.equal(finished.size,4);
+  for(const id of ['3','1','2']) finished.get(id)();
+  await tick();
+  assert.deepEqual(selections,[]);
+  finished.get('0')();
+  assert.equal(JSON.parse(await first).content,'page 0');
+  const rest=Promise.all(calls.slice(1).map((_,index)=>batch.execute(index+1)));
+  for(let i=4;i<7;i++){
+    for(let attempt=0;attempt<20 && !finished.has(String(i));attempt++) await tick();
+    assert.ok(finished.has(String(i)));
+    finished.get(String(i))();
+  }
+  const result=await rest;
+  assert.equal(JSON.parse(result[0]).results[0].content,'page 1');
+  assert.deepEqual(selections,calls.map((_,i)=>'page '+i));
+  assert.deepEqual(references,selections);
+  assert.equal(peak,4);
+  assert.ok(web.responses.size<=MAX_CACHED_RESPONSES);
+  batch.close();
+});
+
+test('a standalone batch skips all transfers in an invalid web run and does not prefetch across local calls',async()=>{
+  const requested=[];
+  const web=make({http:async(_url,{body})=>{requested.push(JSON.parse(body).url);return bytes({content:body});}});
+  const batch=web.prepareBatch([fetchInput('a'),{name:'read_notebook',arguments:'{}'},fetchInput('b'),{name:'search_web',arguments:'invalid'},fetchInput('c')]);
+  await batch.execute(0);
+  assert.deepEqual(requested,['https://example.com/a']);
+  await assert.rejects(batch.execute(1),/未知网页工具/);
+  for(const i of [2,3,4]) await assert.rejects(batch.execute(i),/有效的 JSON/);
+  assert.equal(requested.length,1);
+  batch.close();
+  const blocked=web.prepareBatch([fetchInput('z'),{name:'fetch_page',arguments:{url:'http://localhost/'}}]);
+  await assert.rejects(blocked.execute(0),/私网/);
+  assert.equal(requested.length,1);
+  blocked.close();
+});
+
+test('prefetch shares identical HTTP responses and serializes identical body deduplication',async()=>{
+  let transfers=0,selections=0;
+  const web=make({http:async()=>{transfers++;return bytes({content:'identical'});},selectText:async text=>{selections++;return text;}});
+  const batch=web.prepareBatch([fetchInput('a'),fetchInput('a#anchor'),fetchInput('b')]);
+  const outputs=await Promise.all([0,1,2].map(i=>batch.execute(i).then(JSON.parse)));
+  assert.equal(outputs[0].content,'identical');
+  assert.equal(outputs[1].already_in_context,true);
+  assert.equal(outputs[2].already_in_context,true);
+  assert.equal(transfers,2);
+  assert.equal(selections,1);
+  batch.close();
+});
+
+test('prefetched failures surface only for the matching call and retry uses a new transfer',async()=>{
+  const failed=Error('temporary outage');let attempts=0;
+  const web=make({http:async(_url,{body})=>{
+    if(JSON.parse(body).url.endsWith('/b') && !attempts++) throw failed;
+    await tick();return bytes({content:body});
+  }});
+  const batch=web.prepareBatch([fetchInput('a'),fetchInput('b'),fetchInput('c')]);
+  assert.equal(JSON.parse(await batch.execute(0)).url,'https://example.com/a');
+  await assert.rejects(batch.execute(1),error=>error===failed);
+  assert.equal(JSON.parse(await batch.execute(2)).url,'https://example.com/c');
+  batch.close();
+  await web.execute('fetch_page',fetchInput('b').arguments);
+  assert.equal(attempts,2);
+});
+
+test('an early authentication failure stops prefetch expansion and keeps the original service error',async()=>{
+  const error=Object.assign(Error('expired'),{httpStatus:401});
+  let started=0;
+  const web=make({http:async(_url,{body})=>{
+    started++;
+    if(JSON.parse(body).url.endsWith('/2')) throw error;
+    await tick();return bytes({content:body});
+  }});
+  const batch=web.prepareBatch(Array.from({length:10},(_,i)=>fetchInput(i)));
+  await batch.execute(0);await batch.execute(1);
+  await assert.rejects(batch.execute(2),e=>e===error && e.authExpired);
+  assert.equal(started,4);
+  batch.close();
+});
+
+test('abort or close cancels a web window with delayed transfers and ignores late inputs',async()=>{
+  for(const mode of ['abort','close']){
+    const controller=new AbortController(),signals=[];
+    const web=make({signal:controller.signal,http:async(_url,options)=>{
+      signals.push(options.signal);return new Promise(()=>{});
+    }});
+    const batch=web.prepareBatch(Array.from({length:9},(_,i)=>fetchInput(i)));
+    const first=batch.execute(0);
+    await tick();
+    if(mode==='abort') controller.abort(); else batch.close();
+    await assert.rejects(first,{name:'AbortError'});
+    await assert.rejects(batch.execute(1),{name:'AbortError'});
+    assert.equal(signals.length,4);
+    assert.ok(signals.every(signal=>signal.aborted));
+    assert.deepEqual(web.retainedMaterials,[]);
+    batch.close();
+  }
+});
+
+test('closing a standalone batch during selection releases the queue without emitting references',async()=>{
+  let finish;
+  const web=make({
+    http:async()=>bytes({content:'body'}),
+    selectText:()=>new Promise(resolve=>{finish=resolve;}),
+    onReference:()=>assert.fail('cancelled selection emitted a reference')
+  });
+  const batch=web.prepareBatch([fetchInput('a'),fetchInput('b')]);
+  const first=batch.execute(0),second=batch.execute(1);
+  await tick();assert.ok(finish);
+  batch.close();
+  await assert.rejects(first,{name:'AbortError'});
+  await assert.rejects(second,{name:'AbortError'});
+  finish('too late');await tick();assert.deepEqual(web.retainedMaterials,[]);
+});
+
 test('web schemas describe optional search parameters and require only public URL for fetch', () => {
   assert.deepEqual(webTools.map(tool => tool.function.name), ['search_web', 'fetch_page']);
-  assert.deepEqual(webTools[0].function.parameters.required, ['query']);
+  assert.equal(webTools[0].function.parameters.properties.query.maxLength,10000);
+  assert.deepEqual(webTools[0].function.parameters.properties.type.enum,['text','text_to_image','image_to_image']);
   assert.equal(webTools[0].function.parameters.properties.count.maximum, 50);
   assert.equal(webTools[1].function.parameters.additionalProperties, false);
 });
@@ -34,8 +198,64 @@ test('web URL validation blocks private, local, credential and disguised IP form
 });
 test('web search validates official query, count and boolean bounds without paid requests', async () => {
   const web = make({ http: () => assert.fail('invalid query reached network') });
-  for (const args of [{ query: '' }, { query: '  ' }, { query: 'x'.repeat(129) }, { query: 'x', count: 0 }, { query: 'x', count: 51 }, { query: 'x', count: 1.2 }, { query: 'x', need_content: 'false' }, 'broken', []]) await assert.rejects(web.execute('search_web', args));
+  for (const args of [{ query: '' }, { query: '  ' }, { query: 'x'.repeat(10001) }, { query: 'x', count: 0 }, { query: 'x', count: 51 }, { query: 'x', count: 1.2 }, { query: 'x', need_content: 'false' }, 'broken', []]) await assert.rejects(web.execute('search_web', args));
   await assert.rejects(web.execute('other_tool', { query: 'x' }), /未知/);
+});
+test('search allows long Unicode queries and counts supplementary characters once',async()=>{
+  const seen=[];
+  const web=make({http:async(_,options)=>{seen.push(JSON.parse(options.body));return bytes({type:'text',results:[]});}});
+  for (const query of ['文'.repeat(129),'🔎'.repeat(10000)]) {
+    await web.execute('search_web',{query});
+    assert.deepEqual(seen.at(-1),{query});
+  }
+  await assert.rejects(web.execute('search_web',{query:'🔎'.repeat(10001)}),/10000/);
+  assert.equal(seen.length,2);
+});
+
+test('standalone image search retains only public originals and filtered source descriptions',async()=>{
+  const seen=[], references=[], toImage={type:'text_to_image',query:'orbital diagram',count:2,need_content:true};
+  const web=make({onReference:entry=>references.push(entry),http:async(url,options)=>{
+    assert.equal(url,'https://api.deepseek.com/v1/tools/search');
+    const request=JSON.parse(options.body);seen.push(request);
+    return bytes({type:request.type,results:[
+      {url:'https://example.com/a',title:'Orbital',image:{originurl:'https://example.org/a.png',image_alt:'Figure one',url:'https://proxy.example.org/private',thumbnail_url:'https://proxy.example.org/thumb'},
+       content:[{type:'text',text:'Introduction'},{type:'image',img_url:'data:image/png;base64,SECRET',img_alt:'Plot'},{type:'text',text:'Caption'}]},
+      {url:'https://example.com/b',summary:'Article',image:{originurl:'http://localhost/a.png',image_alt:'data:image/png;base64,'+'A'.repeat(700)},content:[]}
+    ]});
+  }});
+  const result=JSON.parse(await web.execute('search_web',toImage));
+  assert.deepEqual(seen,[toImage]);assert.equal(result.kind,'image_search');
+  assert.equal(result.results[0].image_url,'https://example.org/a.png');
+  assert.equal(result.results[0].image_alt,'Figure one');
+  assert.match(result.results[0].content,/Introduction\n\[Image alt text\] Plot\nCaption/);
+  assert.equal(result.results[1].content,'Article');
+  assert.equal(result.results[1].image_url,undefined);
+  assert.doesNotMatch(JSON.stringify([result,references,web.retainedMaterials]),/SECRET|base64|A{400}|proxy\.example|localhost/);
+});
+
+test('reverse search accepts a public URL and an optional crop, never bytes or file IDs',async()=>{
+  const seen=[], url='https://example.org/a.png';
+  const web=make({http:async(_,options)=>{const input=JSON.parse(options.body);seen.push(input);return bytes({type:input.type,results:[]});}});
+  const args={type:'image_to_image',image:{url,region:{x_min:0.1,x_max:0.8,y_max:0.6}}};
+  await web.execute('search_web',args);
+  await web.execute('search_web',{type:'image_to_image',query:'orbit',image:{url}});
+  assert.deepEqual(seen,[args,{type:'image_to_image',query:'orbit',image:{url}}]);
+  for(const image of [null,{url:'file:///photo.png'},{url:'http://127.0.0.1/a'},{url:'https://example.org/?token=test'},{base64:'AAAA'},{url,base64:'AAAA'},{url,file_id:'file-private'},{url,region:{x_min:0.6,x_max:0.1}},{url,region:{y_min:-1}},{url,region:{x_max:1.1}},{url,region:{unknown:0}}]){
+    await assert.rejects(web.execute('search_web',{type:'image_to_image',image}));
+  }
+  for(const input of [{type:'bad',query:'x'},{type:'text_to_image'},{type:'image_to_image',query:' ',image:{url}},{type:'text_to_image',image:{url},query:'x'}])await assert.rejects(web.execute('search_web',input));
+  assert.equal(seen.length,2);
+});
+
+test('text and image requests with the same query stay distinct during a batch',async()=>{
+  const seen=[];
+  const web=make({http:async(_,options)=>{const input=JSON.parse(options.body);seen.push(input);return bytes({type:input.type||'text',results:[]});}});
+  const calls=[{query:'x'},{type:'text_to_image',query:'x'},{type:'text_to_image',query:'x'}];
+  const batch=web.prepareBatch(calls.map(args=>({name:'search_web',arguments:JSON.stringify(args)})));
+  try{
+    for (const [index,kind] of ['web_search','image_search','image_search'].entries()) assert.equal(JSON.parse(await batch.execute(index)).kind,kind);
+    assert.deepEqual(seen,calls.slice(0,2));
+  } finally {batch.close();}
 });
 test('web search sends only to DeepSeek with the shared key and passes selected text as tool reference', async () => {
   const calls = [], references = [], statuses = [], selections = [];

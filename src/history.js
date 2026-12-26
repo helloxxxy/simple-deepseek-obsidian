@@ -70,6 +70,9 @@ function sameMessage(message, snapshot) {
 }
 function entryMessages(entry) {
   if (Array.isArray(entry.modelMessages) && entry.modelMessages.every(validMessage)) {
+    if (entry.notebookEvent && entry.notebookSkipPendingDelta && entry.modelMessages.length === 2) {
+      return [copyMessage(entry.modelMessages[1])];
+    }
     const messages = entry.modelMessages.map(copyMessage);
     if (entry.label === '你' && entry.files?.length && typeof entry.contextText === 'string' && messages.length === 1 && messages[0].role === 'user') {
       // The original request can omit reference text already supplied by an earlier turn.
@@ -163,7 +166,29 @@ function deduplicateEntryReferences(entry, content, knownLibrary, knownWeb, know
   for (const [start,end,replacement] of edits.sort((a,b) => b[0]-a[0])) content = content.slice(0,start) + replacement + content.slice(end);
   return content;
 }
-function rebuildEntryMessages(entries) {
+// Keep the original file IDs in the transcript. Only the active context and
+// later reconstructions of it should lose a reference the user removed.
+function omitFileReferences(messages, ids) {
+  if (!ids?.length) return messages;
+  const removed = new Set(ids);
+  return messages.map(message => {
+    if (!Array.isArray(message.content) || !message.content.some(block => removed.has(block.file_id))) return message;
+    const content = message.content.map(block => block.type === 'file' && removed.has(block.file_id)
+      ? {type:'text',text:'[This attachment was removed from context. Its original contents are unavailable.]'}
+      : block);
+    return {...message,content};
+  });
+}
+function detachAttachments(session, ids) {
+  if (!ids.length) return;
+  session.detachedFileIds = [...new Set([...(session.detachedFileIds || []),...ids])];
+  const messages = omitFileReferences(session.messages,ids);
+  session.messages.splice(0,session.messages.length,...messages);
+  const removed = new Set(ids);
+  session.files = (session.files || []).filter(file => !removed.has(file.id));
+  session.meter = null;
+}
+function rebuildEntryMessages(entries, detachedFileIds) {
   const messages = [], knownLibrary = new Set(), knownWeb = new Map(), knownImages = new Map(), knownFiles = new Set();
   for (const entry of entries) {
     const restored = entryMessages(entry);
@@ -184,6 +209,6 @@ function rebuildEntryMessages(entries) {
       messages.push(message); rememberWebResults(message, knownWeb);
     }
   }
-  return messages;
+  return omitFileReferences(messages,detachedFileIds);
 }
-module.exports = { validMessage, copyMessage, sameMessage, entryMessages, repairOpenTools, rebuildEntryMessages };
+module.exports = { validMessage, copyMessage, sameMessage, entryMessages, repairOpenTools, rebuildEntryMessages, detachAttachments };

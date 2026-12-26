@@ -10,6 +10,74 @@ const until = async predicate => {
   assert.fail('Timed out waiting for the workflow checkpoint');
 };
 
+test('explicit links on Pro prefetch four at a time while the model and saved sources keep input order',async()=>{
+  const urls=Array.from({length:6},(_,i)=>'https://example.com/page-'+i);
+  const completed=[],selected=[],requests=[];
+  let active=0,peak=0;
+  const env=ui(async (_key,messages,_signal,delta)=>{
+    requests.push(structuredClone(messages));
+    delta('I read the pages.');
+    return {prompt_tokens:220,completion_tokens:6};
+  },async()=>'',{
+    saved:{uiLanguage:'en',webEnabled:true,model:'deepseek-v4-pro'},
+    webHttp:async (url,{body})=>{
+      assert.equal(url,'https://api.deepseek.com/v1/tools/fetch');
+      const input=JSON.parse(body);
+      active++;peak=Math.max(peak,active);
+      if (input.url===urls[0]) await new Promise(setImmediate);
+      await new Promise(setImmediate);
+      active--;completed.push(input.url);
+      return Buffer.from(JSON.stringify({title:input.url,content:'Source #'+urls.indexOf(input.url)}));
+    }
+  });
+  await env.plugin.onload();
+  env.plugin.keys.deepseek='fake';
+  const view=env.plugin.factory({});
+  await view.onOpen();
+  view.selectTextRange=async (body,name)=>{selected.push(name);return body;};
+  const input='Read '+[...urls,urls[1]+'#repeat'].map(url=>'@['+url+']').join(' ');
+  view.input.value=input;
+  await view.send();
+  assert.equal(requests.length,1,view.status.textContent);
+  assert.equal(peak,4);
+  assert.equal(completed.length,urls.length);
+  assert.ok(completed.indexOf(urls[1])<completed.indexOf(urls[0]));
+  assert.deepEqual(selected,urls);
+  assert.deepEqual(requests[0].at(-1).content.match(/Source #\d/g),urls.map((_,i)=>'Source #'+i));
+  assert.equal(view.session.entries[0].raw,input);
+  assert.deepEqual(Array.from(view.session.entries[1].sources,item=>item.url),urls);
+  const id=env.plugin.activeConversationId;
+  await view.onClose();
+  assert.deepEqual(env.conversationState.get(id).session.entries[1].sources.map(item=>item.url),urls);
+});
+
+test('Stop during explicit link prefetch cancels the active window and preserves the unsent draft',async()=>{
+  const signals=[];
+  let requests=0;
+  const env=ui(async()=>{requests++;},async()=>'',{
+    saved:{uiLanguage:'en',webEnabled:true,model:'deepseek-v4-pro'},
+    webHttp:async (_url,{signal})=>{signals.push(signal);return new Promise(()=>{});}
+  });
+  await env.plugin.onload();
+  env.plugin.keys.deepseek='fake';
+  const view=env.plugin.factory({});
+  await view.onOpen();
+  const draft=Array.from({length:8},(_,i)=>'@[https://example.com/'+i+']').join(' ');
+  view.input.value=draft;
+  const pending=view.send();
+  await until(()=>signals.length===4);
+  view.sendButton.click();
+  await pending;
+  assert.equal(requests,0);
+  assert.equal(signals.length,4);
+  assert.ok(signals.every(signal=>signal.aborted));
+  assert.equal(view.input.value,draft);
+  assert.equal(view.session.messages.length,0);
+  assert.equal(view.session.entries.length,0);
+  assert.equal(view.controller,null);
+  await view.onClose();
+});
+
 async function delayedHistory() {
   let hold = false, held = false, release, finish, requests = 0;
   const trashed = [];

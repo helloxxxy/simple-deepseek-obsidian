@@ -4,6 +4,7 @@ const net = require('node:net');
 const http = require('node:http');
 const { spawn } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
+const timers = require('node:timers');
 
 function checkCancelled(signal) {
   if (signal?.aborted) { const error = new Error('已取消 Jupyter 连接'); error.name = 'AbortError'; throw error; }
@@ -13,8 +14,8 @@ function wait(ms, signal) {
   return new Promise((resolve, reject) => {
     try { checkCancelled(signal); } catch (error) { reject(error); return; }
     const done = () => { signal?.removeEventListener('abort', abort); resolve(); };
-    const timer = setTimeout(done, ms);
-    const abort = () => { clearTimeout(timer); signal.removeEventListener('abort', abort); try { checkCancelled(signal); } catch (error) { reject(error); } };
+    const timer = timers.setTimeout(done, ms);
+    const abort = () => { timers.clearTimeout(timer); signal.removeEventListener('abort', abort); try { checkCancelled(signal); } catch (error) { reject(error); } };
     signal?.addEventListener('abort', abort, { once: true });
   });
 }
@@ -76,9 +77,9 @@ async function freePort() {
 function probeServer(baseUrl, token, timeout = 1000, signal) {
   return new Promise((resolve, reject) => {
     let settled = false, request;
-    const finish = (value, error) => { if (settled) return; settled = true; clearTimeout(deadline); signal?.removeEventListener('abort', abort); request?.destroy(); error ? reject(error) : resolve(value); };
+    const finish = (value, error) => { if (settled) return; settled = true; timers.clearTimeout(deadline); signal?.removeEventListener('abort', abort); request?.destroy(); error ? reject(error) : resolve(value); };
     const abort = () => { try { checkCancelled(signal); } catch (error) { finish(false, error); } };
-    const deadline = setTimeout(() => finish(false), timeout);
+    const deadline = timers.setTimeout(() => finish(false), timeout);
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) { abort(); return; }
     try {
@@ -93,9 +94,9 @@ function probeServer(baseUrl, token, timeout = 1000, signal) {
 function probeReady(probe, baseUrl, token, signal, timeout = 1000) {
   return new Promise((resolve, reject) => {
     let settled = false; const controller = new AbortController();
-    const finish = (value, error) => { if (settled) return; settled = true; clearTimeout(deadline); signal?.removeEventListener('abort', abort); error ? reject(error) : resolve(value); };
+    const finish = (value, error) => { if (settled) return; settled = true; timers.clearTimeout(deadline); signal?.removeEventListener('abort', abort); error ? reject(error) : resolve(value); };
     const abort = () => { controller.abort(); try { checkCancelled(signal); } catch (error) { finish(false, error); } };
-    const deadline = setTimeout(() => { controller.abort(); finish(false); }, timeout);
+    const deadline = timers.setTimeout(() => { controller.abort(); finish(false); }, timeout);
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) { abort(); return; }
     Promise.resolve().then(() => { checkCancelled(controller.signal); return probe(baseUrl, token, timeout, controller.signal); }).then(value => finish(!!value), error => finish(false, error));
@@ -147,15 +148,15 @@ async function stopLocalJupyter(local) {
   local.stopPromise = (async () => {
     await new Promise(resolve => {
       let settled = false, request;
-      const done = () => { if (settled) return; settled = true; clearTimeout(deadline); resolve(); };
-      const deadline = setTimeout(() => { request?.destroy(); done(); }, 5000);
+      const done = () => { if (settled) return; settled = true; timers.clearTimeout(deadline); resolve(); };
+      const deadline = timers.setTimeout(() => { request?.destroy(); done(); }, 5000);
       try {
         request = http.request(local.baseUrl + '/api/shutdown', { method: 'POST', headers: { Authorization: `token ${local.token}` }, timeout: 2000 }, response => { response.resume(); for (const event of ['end', 'error', 'aborted', 'close']) response.once(event, done); });
         request.on('error', done); request.on('timeout', () => { request.destroy(); done(); }); request.end();
       } catch { done(); }
     });
     const deadline = Date.now() + 3000;
-    while (local.child.exitCode === null && local.child.signalCode === null && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
+    while (local.child.exitCode === null && local.child.signalCode === null && Date.now() < deadline) await new Promise(resolve => timers.setTimeout(resolve, 100));
     if (local.child.exitCode === null && local.child.signalCode === null) local.child.kill?.();
   })();
   return local.stopPromise;

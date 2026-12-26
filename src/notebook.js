@@ -8,6 +8,9 @@ const { buildSystemPrompt } = require('./prompts');
 const { sanitizeReferenceText } = require('./text-safety');
 const { outputFigures, figureFile } = require('./notebook-images');
 
+// Use one host for fetch and both ends of each timer, including in windowless Node.
+const rtcHost = typeof window === 'undefined' ? globalThis : window;
+
 const NOTEBOOK_SYSTEM_PROMPT = buildSystemPrompt({ webEnabled: true, notebookMode: true, notebookEnabled: true });
 
 const joinSource = value => Array.isArray(value) ? value.join('') : String(value || '');
@@ -67,6 +70,26 @@ function snapshotFromSafe(safe) {
   return snapshot;
 }
 function notebookSnapshot(notebook) { return snapshotFromSafe(safeNotebook(notebook,true)); }
+// Acknowledging an edit advances only the cells and outputs known to the model.
+// The RTC snapshot can also contain new work performed outside this request.
+function appliedNotebookSnapshot(previous, before, patch, task) {
+  if (!previous) return null;
+  let projected;
+  if (task?.done && task.baseHash === previous.hash) {
+    projected = task.notebook;
+  } else if (previous.hash === patch.baseHash) {
+    // If the server will assign the new IDs, wait for the next live delta.
+    if (patch.operations.some(op => op.type === 'insert_cell' && !op.cellId)) return null;
+    projected = validatePatch(before,patch).notebook;
+  } else return null;
+  const safe = safeNotebook(projected);
+  const inserted = new Set(patch.operations.filter(op => op.type === 'insert_cell').map(op => op.cellId));
+  for (const cell of safe.cells) {
+    const figures = previous.cells[cell.cellId]?.figures;
+    if (figures && !inserted.has(cell.cellId)) cell.figures = figures;
+  }
+  return snapshotFromSafe(safe);
+}
 function sourceLinePatch(before, after) {
   const oldLines = before.split('\n'), newLines = after.split('\n');
   let start = 0, oldEnd = oldLines.length, newEnd = newLines.length;
@@ -226,6 +249,46 @@ function taskBatch(value) {
   const batch = normalizePatch(value);
   return { baseHash: batch.baseHash, operations: batch.operations.map(taskOperation), done: batch.done === true };
 }
+function combineNotebookEdits(values) {
+  if (!Array.isArray(values) || !values.length) throw Error('Missing Notebook edit calls.');
+  if (values.some(value => typeof value?.done !== 'boolean')) throw Error('Each call requires a boolean done field.');
+  const batches = values.map(taskBatch);
+  const {baseHash} = batches[0];
+  if (batches.some(batch => batch.baseHash !== baseHash)) throw Error('The edit calls specify different base hashes.');
+  if (!batches.every(batch => batch.done) && batches.slice(0,-1).some(batch => batch.done)) {
+    throw Error('A call finalized the task before its siblings finished.');
+  }
+  const owners = new Map(), operations = [];
+  for (const [ordinal,batch] of batches.entries()) {
+    if (!batch.operations.length && !(ordinal === batches.length - 1 && batch.done)) {
+      throw Error('An edit call has no operations.');
+    }
+    for (const op of batch.operations) {
+      if (op.type !== 'set_source' && op.type !== 'replace_text') {
+        throw Error('Structural edits and source chunks require a single ordered call.');
+      }
+      if (owners.has(op.cellId) && owners.get(op.cellId) !== ordinal) {
+        throw Error('Several edit calls target the same cell.');
+      }
+      owners.set(op.cellId,ordinal);
+      operations.push(op);
+    }
+  }
+  return {baseHash,operations,done:batches.at(-1).done};
+}
+function checkParallelTargets(notebook, operations) {
+  const indices = new Map();
+  for (const [index,cell] of notebook.cells.entries()) {
+    const id = cellId(cell,index);
+    indices.set(id, cell.id === id && !indices.has(id) ? index : null);
+  }
+  for (const op of operations) {
+    const index = indices.get(op.cellId);
+    if (index == null || (op.index != null && op.index !== index)) {
+      throw Error('Each parallel edit must identify one existing cell by its unique cellId.');
+    }
+  }
+}
 function taskNotebook(value) {
   if (!value || !Array.isArray(value.cells)) throw Error('Notebook 暂存任务无效');
   return {
@@ -270,13 +333,34 @@ class NotebookEditBuffer {
     const end = Math.min(source.length, offset + limit);
     return { ...this.status(), pending: !!this.chunk, ...(this.chunk ? { operation: taskOperation(this.chunk.operation) } : {}), offset, totalCharacters: source.length, totalLength: source.length, nextOffset: end, source: source.slice(offset, end), hasMore: end < source.length };
   }
+  stageBatch(values) {
+    if (Array.isArray(values) && values.length === 1) return [this.stage(values[0])];
+    try {
+      // One scratch workspace and one durable revision for all sibling calls.
+      const result = this.#stage(combineNotebookEdits(values),true);
+      return values.map(() => ({...result}));
+    } catch (cause) {
+      const status = this.status();
+      const help = status.done ? 'This task is already complete.' :
+        'Retry as one ordered stage_notebook_edits call using the returned currentHash. Preserve previously accepted work.';
+      throw Object.assign(Error(cause.message + ' ' + help,{cause}),{
+        code:'NOTEBOOK_BATCH_CONFLICT',status,executed:false,applied:false
+      });
+    }
+  }
   stage(value) {
-    const batch = taskBatch(value), fingerprint = hash(batch);
+    return this.#stage(taskBatch(value),false);
+  }
+  #stage(batch, parallel) {
+    const fingerprint = hash(batch);
     if (this.acceptedBatches.has(fingerprint)) return { ...this.status(), replayed: true };
     const duplicateChunks = batch.operations.length > 0 && batch.operations.every(op => op.type === 'source_chunk' && this.acceptedParts.get(`${op.chunkId}:${op.part}`) === hash(op));
     if (duplicateChunks && (!batch.done || this.done)) return { ...this.status(), replayed: true };
     if (this.done) throw Error('Notebook 修改批次已经完成');
-    if (batch.baseHash !== this.currentHash) throw Error('Notebook 已在别处发生变化，请重新生成或检查补丁');
+    if (batch.baseHash !== this.currentHash) {
+      throw Object.assign(Error('Notebook 暂存版本已更新，请使用最新暂存哈希'),{code:'STALE_STAGING_HASH',status:this.status()});
+    }
+    if (parallel) checkParallelTargets(this.notebook,batch.operations);
     let virtual = this.notebook, workspace = null, pending = this.chunk ? { ...this.chunk, parts: [...this.chunk.parts] } : null;
     const operations = [], ids = new Set(this.chunkIds), parts = new Map(this.acceptedParts);
     let acceptedProgress = 0;
@@ -396,6 +480,14 @@ function requestUrlFetch(requestUrl) {
     return { ok: response.status >= 200 && response.status < 300, status: response.status, json: async () => { if (options.signal?.aborted) throw abortReason(options.signal); return response.json; } };
   };
 }
+function closeSocket(socket) {
+  try {
+    socket?.close?.();
+  } catch {
+    // A failed handshake can leave a transport that cannot close cleanly.
+    // The notebook, pending requests, and other sockets still need cleanup.
+  }
+}
 class YSocket {
   constructor({ url, token, roomId, sessionId, notebook, timeout = 15000, signal, onClose = () => {} }) {
     this.notebook = notebook || new (require('@jupyter/ydoc').YNotebook)(); this.closed = false; this.synced = false; this.signal = signal; this.onClose = onClose;
@@ -406,7 +498,7 @@ class YSocket {
     this.abort = () => this.close(abortReason(signal));
     signal?.addEventListener('abort', this.abort, { once: true });
     if (signal?.aborted) { this.abort(); return; }
-    this.timer = setTimeout(() => this.fail(Error('Jupyter RTC 连接超时')), timeout);
+    this.timer = rtcHost.setTimeout(() => this.fail(Error('Jupyter RTC 连接超时')), timeout);
     try { this.socket = new WebSocket(this.url, { maxPayload: 128 * 1024 * 1024 }); }
     catch (error) { this.fail(error); return; }
     this.onUpdate = (update, origin) => {
@@ -430,22 +522,22 @@ class YSocket {
       const reply = encoding.createEncoder(); encoding.writeVarUint(reply, 0);
       sync.readSyncMessage(decoder, reply, this.notebook.ydoc, this);
       if (encoding.length(reply) > 1 && this.socket.readyState === WebSocket.OPEN) this.socket.send(encoding.toUint8Array(reply));
-      if (subtype === 1 && !this.synced) { this.synced = true; clearTimeout(this.timer); this.resolveReady(this); }
+      if (subtype === 1 && !this.synced) { this.synced = true; rtcHost.clearTimeout(this.timer); this.resolveReady(this); }
     } catch (error) { this.fail(Error('Jupyter RTC 数据无法解析：' + error.message)); }
   }
   fail(error) { this.close(error); }
   close(error = jupyterClosed()) {
     if (this.closed) return;
-    this.closed = true; this.synced = false; clearTimeout(this.timer); this.signal?.removeEventListener('abort', this.abort);
+    this.closed = true; this.synced = false; rtcHost.clearTimeout(this.timer); this.signal?.removeEventListener('abort', this.abort);
     this.rejectReady(error);
     if (this.onUpdate) this.notebook.ydoc.off('update', this.onUpdate);
-    try { this.socket?.close(); } catch {}
+    closeSocket(this.socket);
     this.notebook.dispose(); this.onClose(error);
   }
 }
 class JupyterRtcClient {
-  constructor({ baseUrl, token = '', notebookPath, fetchImpl = (url, options) => globalThis.fetch(url, options), onStatus = () => {}, timeout = 15000, restTimeout = 60000, kernelIdleGrace = 20000, kernelPollInterval = 5000, changeNotifyDelay = 100 }) {
-    this.baseUrl = normalizeBaseUrl(baseUrl); this.token = token.trim(); this.path = encodeNotebookPath(notebookPath); this.fetch = (url, options) => fetchImpl.call(globalThis, url, options); this.onStatus = onStatus; this.timeout = timeout; this.restTimeout = restTimeout; this.kernelIdleGrace = kernelIdleGrace; this.kernelPollInterval = kernelPollInterval; this.socket = null; this.changeListeners = new Set();
+  constructor({ baseUrl, token = '', notebookPath, fetchImpl = rtcHost.fetch, onStatus = () => {}, timeout = 15000, restTimeout = 60000, kernelIdleGrace = 20000, kernelPollInterval = 5000, changeNotifyDelay = 100 }) {
+    this.baseUrl = normalizeBaseUrl(baseUrl); this.token = token.trim(); this.path = encodeNotebookPath(notebookPath); this.fetch = (url, options) => fetchImpl.call(rtcHost, url, options); this.onStatus = onStatus; this.timeout = timeout; this.restTimeout = restTimeout; this.kernelIdleGrace = kernelIdleGrace; this.kernelPollInterval = kernelPollInterval; this.socket = null; this.changeListeners = new Set();
     this.closed = false; this.lifetime = new AbortController(); this.requestControllers = new Set(); this.kernelSockets = new Set(); this.connecting = null; this.kernelConnecting = null;
     this.changeTimer = null; this.changeNotifyDelay = Number.isFinite(changeNotifyDelay) ? Math.max(0, changeNotifyDelay) : 100;
   }
@@ -456,11 +548,11 @@ class JupyterRtcClient {
     this.assertOpen();
     const signals = [this.lifetime.signal, signal].filter(Boolean), cancels = signals.map(parent => () => controller.abort(abortReason(parent)));
     signals.forEach((parent, index) => { parent.addEventListener('abort', cancels[index], { once: true }); if (parent.aborted) cancels[index](); });
-    const timer = setTimeout(() => controller.abort(Error(message)), timeout);
+    const timer = rtcHost.setTimeout(() => controller.abort(Error(message)), timeout);
     try {
       const result = await abortable(Promise.resolve().then(() => { this.assertOpen(); if (controller.signal.aborted) throw abortReason(controller.signal); return work(controller.signal); }), controller.signal);
       this.assertOpen(); return result;
-    } finally { clearTimeout(timer); signals.forEach((parent, index) => parent.removeEventListener('abort', cancels[index])); }
+    } finally { rtcHost.clearTimeout(timer); signals.forEach((parent, index) => parent.removeEventListener('abort', cancels[index])); }
   }
   async request(url, options = {}) {
     const controller = new AbortController(); this.requestControllers.add(controller);
@@ -493,7 +585,7 @@ class JupyterRtcClient {
     this.onStatus('connected'); this.assertOpen();
     this.onNotebookUpdate = (_update, origin) => {
       if (!this.connected || this.socket !== socket || origin !== socket || !this.changeListeners.size || this.changeTimer !== null) return;
-      this.changeTimer = setTimeout(() => {
+      this.changeTimer = rtcHost.setTimeout(() => {
         this.changeTimer = null;
         if (!this.connected || this.socket !== socket || !this.changeListeners.size) return;
         const value = this.read(); for (const listener of this.changeListeners) listener(value);
@@ -504,7 +596,7 @@ class JupyterRtcClient {
     } catch (error) { this.close(error); throw error; }
   }
   read() { if (!this.connected) throw Error('Jupyter RTC 尚未连接'); return this.socket.notebook.toJSON(); }
-  onChange(listener) { this.assertOpen(); this.changeListeners.add(listener); return () => { this.changeListeners.delete(listener); if (!this.changeListeners.size) { clearTimeout(this.changeTimer); this.changeTimer = null; } }; }
+  onChange(listener) { this.assertOpen(); this.changeListeners.add(listener); return () => { this.changeListeners.delete(listener); if (!this.changeListeners.size) { rtcHost.clearTimeout(this.changeTimer); this.changeTimer = null; } }; }
   async applyPatch(patch) {
     if (!this.connected) throw Error('Jupyter RTC 尚未连接');
     const before = this.read();
@@ -557,7 +649,8 @@ class JupyterRtcClient {
     } catch (error) {
       // The Yjs transaction has already been sent. A lost confirmation must not
       // offer a second application or roll back edits made concurrently.
-      let notebook = submitted; try { notebook = this.read(); } catch {}
+      let notebook;
+      try { notebook = this.read(); } catch { notebook = submitted; }
       throw Object.assign(error instanceof Error ? error : Error(String(error)), { applied: true, notebook });
     }
   }
@@ -593,7 +686,7 @@ class JupyterRtcClient {
       pending.messages.push(message);
       if (message.channel === 'iopub' && message.header?.msg_type === 'status' && message.content?.execution_state === 'idle') { kernel.pending.delete(id); pending.resolve(pending.messages); }
     });
-    socket.on('error', error => { fail(Error('Jupyter Kernel 连接失败：' + (error.message || '连接错误'))); try { socket.close(); } catch {} });
+    socket.on('error', error => { fail(Error('Jupyter Kernel 连接失败：' + (error.message || '连接错误'))); closeSocket(socket); });
     socket.on('close', () => { fail(Error('Jupyter Kernel 连接已断开')); this.kernelSockets.delete(socket); });
     let opened, failed, disconnected;
     const ready = new Promise((resolve, reject) => {
@@ -608,7 +701,7 @@ class JupyterRtcClient {
     this.kernel = kernel;
     return kernel;
     } catch (error) {
-      if (socket) { this.kernelSockets.delete(socket); if (socket.readyState !== WebSocket.CLOSING && socket.readyState !== WebSocket.CLOSED) { try { socket.close(); } catch {} } }
+      if (socket) { this.kernelSockets.delete(socket); if (socket.readyState !== WebSocket.CLOSING && socket.readyState !== WebSocket.CLOSED) { closeSocket(socket); } }
       throw error;
     }
   }
@@ -618,10 +711,10 @@ class JupyterRtcClient {
     const message = { channel: 'shell', header: { msg_id: msgId, username: 'simple-deepseek', session: kernel.sessionId, date: new Date().toISOString(), msg_type: msgType, version: '5.3' }, parent_header: {}, metadata: {}, content };
     const response = new Promise((resolve, reject) => {
       let checking = false, idleSince = 0, settled = false;
-      const finish = (callback, value) => { if (settled) return; settled = true; clearTimeout(timer); clearInterval(monitor); this.lifetime.signal.removeEventListener('abort', cancel); kernel.pending.delete(msgId); callback(value); };
+      const finish = (callback, value) => { if (settled) return; settled = true; rtcHost.clearTimeout(timer); rtcHost.clearInterval(monitor); this.lifetime.signal.removeEventListener('abort', cancel); kernel.pending.delete(msgId); callback(value); };
       const cancel = () => finish(reject, abortReason(this.lifetime.signal));
-      const timer = setTimeout(() => { kernel.pending.delete(msgId); finish(reject, Error('Jupyter Kernel 执行超时')); }, 30 * 60 * 1000);
-      const monitor = setInterval(async () => {
+      const timer = rtcHost.setTimeout(() => { kernel.pending.delete(msgId); finish(reject, Error('Jupyter Kernel 执行超时')); }, 30 * 60 * 1000);
+      const monitor = rtcHost.setInterval(async () => {
         if (checking || !kernel.pending.has(msgId)) return;
         checking = true;
         try {
@@ -633,7 +726,10 @@ class JupyterRtcClient {
             const pending = kernel.pending.get(msgId);
             if (pending) { kernel.pending.delete(msgId); pending.reject(Error('Jupyter Kernel 已空闲，但插件没有收到本次执行完成消息；请重新连接后重试')); }
           }
-        } catch {} finally { checking = false; }
+        } catch {
+          // Polling is advisory. The kernel socket can still deliver completion.
+          return;
+        } finally { checking = false; }
       }, this.kernelPollInterval);
       kernel.pending.set(msgId, { messages: [], resolve: value => finish(resolve, value), reject: error => finish(reject, error) });
       this.lifetime.signal.addEventListener('abort', cancel, { once: true });
@@ -711,7 +807,8 @@ class JupyterRtcClient {
     if (clean) {
       delete this.lastCleanRun;
       const kernel = await this.ensureKernel(); assertTargets(); await this.json(`/api/kernels/${encodeURIComponent(kernel.id)}/restart`, { method: 'POST', body: '{}' });
-      try { kernel.socket.close(); } catch {} if (this.kernel === kernel) this.kernel = null;
+      closeSocket(kernel.socket);
+      if (this.kernel === kernel) this.kernel = null;
       const current = assertTargets(); model.transact(() => { for (const { cell } of current) { cell.clearOutputs('simple-deepseek-clean'); cell.setExecutionCount(null); } }, true, 'simple-deepseek-clean');
     }
     for (let done = 0; done < targets.length; done++) {
@@ -740,24 +837,24 @@ class JupyterRtcClient {
         if (lastHash === expected || (typeof accept === 'function' && accept(snapshot))) return;
       }
       finally { verifier.close(); }
-      await this.wait(() => new Promise(resolve => setTimeout(resolve, 50)));
+      await this.wait(() => new Promise(resolve => rtcHost.setTimeout(resolve, 50)));
     }
     throw Error(`Jupyter 未确认本次 Notebook 更新（服务器哈希 ${lastHash.slice(0, 12) || '未知'}）`);
   }
   close(error = jupyterClosed()) {
     if (this.closed) return;
     this.closed = true;
-    clearTimeout(this.changeTimer); this.changeTimer = null;
+    rtcHost.clearTimeout(this.changeTimer); this.changeTimer = null;
     const socket = this.socket; this.socket = null;
     if (socket && this.onNotebookUpdate) socket.notebook.ydoc.off('update', this.onNotebookUpdate);
     this.onNotebookUpdate = null; this.lifetime.abort(error);
     for (const controller of this.requestControllers) controller.abort(error);
     this.requestControllers.clear();
     if (socket instanceof YSocket) socket.close(error);
-    else { try { socket?.close?.(); } catch {} socket?.notebook?.dispose?.(); }
+    else { closeSocket(socket); socket?.notebook?.dispose?.(); }
     for (const pending of this.kernel?.pending?.values?.() || []) pending.reject(error);
     this.kernel?.pending?.clear?.();
-    for (const pending of this.kernelSockets) { try { pending.close(); } catch {} }
+    for (const pending of this.kernelSockets) closeSocket(pending);
     this.kernelSockets.clear(); this.kernel = null; this.changeListeners.clear(); this.onStatus('disconnected', error);
   }
 }
@@ -765,4 +862,4 @@ function resultJson(notebook) {
   const safe = safeNotebook(notebook);
   return { notebookHash: safe.notebookHash, generatedAt: new Date().toISOString(), cells: safe.cells.filter(cell => cell.outputs.length).map(({ cellId, index, executionCount, outputs }) => ({ cellId, index, executionCount, outputs })) };
 }
-module.exports = { NOTEBOOK_SYSTEM_PROMPT, safeOutputs, safeNotebook, notebookHash, notebookSnapshot, notebookDelta, notebookContext, notebookCurrentHash, figureFile, parsePatch, describePatch, validatePatch, NotebookPatchWorkspace, NotebookEditBuffer, normalizeBaseUrl, encodeNotebookPath, requestUrlFetch, JupyterRtcClient, resultJson, hash };
+module.exports = { NOTEBOOK_SYSTEM_PROMPT, safeOutputs, safeNotebook, notebookHash, notebookSnapshot, appliedNotebookSnapshot, notebookDelta, notebookContext, notebookCurrentHash, figureFile, parsePatch, describePatch, validatePatch, NotebookPatchWorkspace, NotebookEditBuffer, normalizeBaseUrl, encodeNotebookPath, requestUrlFetch, JupyterRtcClient, resultJson, hash };

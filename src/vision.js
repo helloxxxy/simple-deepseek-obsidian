@@ -23,6 +23,48 @@ function imageMime(bytes) {
   throw new Error('DeepSeek 原生识图仅支持 PNG、JPEG、GIF 和 WebP；请先转换图片格式');
 }
 
+// Read dimensions without allocating a decoded raster. Unknown or incomplete
+// headers are left for the file service to validate.
+function storedImageDimensions(bytes) {
+  const data = Buffer.from(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  let mime;
+  try { mime = imageMime(data); } catch { return null; }
+  const dimensions = (width,height) => width && height ? {width,height} : null;
+  if (mime === 'image/png' && data.length >= 24 && data.toString('ascii',12,16) === 'IHDR') {
+    return dimensions(data.readUInt32BE(16),data.readUInt32BE(20));
+  }
+  if (mime === 'image/gif' && data.length >= 10) {
+    return dimensions(data.readUInt16LE(6),data.readUInt16LE(8));
+  }
+  if (mime === 'image/webp') {
+    const type = data.toString('ascii',12,16);
+    if (type === 'VP8X' && data.length >= 30) return dimensions(1+data.readUIntLE(24,3),1+data.readUIntLE(27,3));
+    if (type === 'VP8L' && data.length >= 25 && data[20] === 0x2f) {
+      const size = data.readUInt32LE(21);
+      return dimensions(1+(size & 0x3fff),1+((size >>> 14) & 0x3fff));
+    }
+    if (type === 'VP8 ' && data.length >= 30 && data.readUIntBE(23,3) === 0x9d012a) {
+      return dimensions(data.readUInt16LE(26) & 0x3fff,data.readUInt16LE(28) & 0x3fff);
+    }
+  }
+  if (mime === 'image/jpeg') {
+    // JPEG metadata segments can precede the start-of-frame marker.
+    let offset = 2;
+    while (offset < data.length && data[offset] === 0xff) {
+      while (data[offset] === 0xff) offset++;
+      const marker = data[offset++];
+      if (marker === 0xda || marker === 0xd9 || offset + 2 > data.length) break;
+      const length = data.readUInt16BE(offset);
+      if (length < 2 || offset + length > data.length) break;
+      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4,0xc8,0xcc].includes(marker) && length >= 8) {
+        return dimensions(data.readUInt16BE(offset+5),data.readUInt16BE(offset+3));
+      }
+      offset += length;
+    }
+  }
+  return null;
+}
+
 function assertVisionImageSize(size) {
   if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_VISION_IMAGE) {
     throw new Error('图片必须大于 0 且不超过 DeepSeek 官方的 32 MiB 上限');
@@ -31,9 +73,9 @@ function assertVisionImageSize(size) {
 
 function decodeImageDimensions(bytes, mime, {
   signal,
-  ImageCtor = globalThis.Image,
-  BlobCtor = globalThis.Blob,
-  url = globalThis.URL
+  ImageCtor = typeof Image === 'undefined' ? undefined : Image,
+  BlobCtor = Blob,
+  url = URL
 } = {}) {
   checkAbort(signal);
   if (typeof ImageCtor !== 'function' || typeof BlobCtor !== 'function' || typeof url?.createObjectURL !== 'function' || typeof url?.revokeObjectURL !== 'function') {
@@ -105,6 +147,7 @@ module.exports = {
   MAX_VISION_REQUEST,
   safeVisionText,
   imageMime,
+  storedImageDimensions,
   assertVisionImageSize,
   decodeImageDimensions,
   validateVisionImage,

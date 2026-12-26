@@ -132,7 +132,12 @@ test('Notebook edit batches use virtual hashes, keep insertion IDs, and leave fa
   const snapshot = buffer.snapshot();
   assert.throws(() => buffer.stage({ baseHash: buffer.currentHash, operations: [{ type: 'set_source', cellId: 'calc', source: 'not committed' }, { type: 'delete_cell', cellId: 'absent' }], done: true }), /找不到/);
   assert.deepEqual(buffer.snapshot(), snapshot); assert.equal(buffer.done, false);
-  assert.throws(() => buffer.stage({ baseHash: notebookHash(original), operations: [], done: true }), /发生变化/);
+  assert.throws(() => buffer.stage({ baseHash: notebookHash(original), operations: [], done: true }), error => {
+    assert.equal(error.code,'STALE_STAGING_HASH');
+    assert.deepEqual(error.status,buffer.status());
+    assert.match(error.message,/暂存版本/);
+    return true;
+  });
   buffer.stage({ baseHash: buffer.currentHash, operations: [{ type: 'replace_text', cellId: inserted.id, oldText: '3', newText: '4' }], done: true });
   const patch = buffer.result(); assert.equal(patch.baseHash, notebookHash(original)); assert.equal(patch.operations.length, 2);
   const model = YNotebook.create({ data: original }), client = new JupyterRtcClient({ baseUrl: 'http://127.0.0.1:8888', notebookPath: 'test.ipynb' });

@@ -69,9 +69,10 @@ test('skipped source resources retain path, device and aggregate expansion prote
  assert.throws(()=>source.sourceFiles(zipSync({'../plot.pdf':strToU8('ignored')})),/不安全路径/);
  assert.throws(()=>source.sourceFiles(Buffer.concat([tarFile('../plot.pdf','ignored'),Buffer.alloc(1024)])),/不安全路径/);
  assert.throws(()=>source.sourceFiles(Buffer.concat([tarFile('plot.pdf','target','2'),Buffer.alloc(1024)])),/链接/);
- const declaredSize=(name,size)=>{const zip=Buffer.from(zipSync({[name]:strToU8('small')})),central=zip.indexOf(Buffer.from([80,75,1,2]));assert.ok(central>=0);zip.writeUInt32LE(size,central+24);return zip;};
- assert.throws(()=>source.sourceFiles(declaredSize('ignored.pdf',129*1024*1024)),/源码文件过大/);
- assert.throws(()=>source.sourceFiles(declaredSize('main.tex',17*1024*1024)),/源码文件过大/);
+ const large = new Uint8Array(17 * 1024 * 1024);
+ const figures = Object.fromEntries(Array.from({length:8},(_,i)=>['figure'+i+'.pdf',large]));
+ assert.throws(()=>source.sourceFiles(zipSync(figures)),/源码文件过大/);
+ assert.throws(()=>source.sourceFiles(zipSync({'main.tex':large})),/源码文件过大/);
 });
 test('arXiv import keeps usable source when its bundle also contains a large figure',async()=>fixture(async root=>{
  const zip=Buffer.from(zipSync({'main.tex':strToU8('\\documentclass{article}\n\\begin{document}PAPER TEXT\\end{document}'),'figure.pdf':new Uint8Array(17*1024*1024)}));

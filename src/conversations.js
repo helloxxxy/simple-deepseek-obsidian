@@ -3,6 +3,7 @@ const { constants } = require('node:fs');
 const path = require('node:path');
 const { randomBytes, createHash } = require('node:crypto');
 const { hostname } = require('node:os');
+const { setTimeout: delay } = require('node:timers/promises');
 const { validMessage } = require('./history');
 
 const MAX_CONVERSATION_BYTES = 64 * 1024 * 1024;
@@ -50,11 +51,15 @@ function resolveConversationDirectory(app, manifest = {}) {
   const baseValue = typeof adapter?.getBasePath === 'function' ? adapter.getBasePath() : adapter?.basePath;
   if (typeof baseValue !== 'string' || !baseValue.trim()) throw Error('无法确定笔记库本地路径，不能保存对话文件');
   const vault = path.resolve(baseValue);
-  const configDir = typeof app?.vault?.configDir === 'string' && app.vault.configDir ? app.vault.configDir : '.obsidian';
-  const relativePlugin = typeof manifest.dir === 'string' && manifest.dir ? manifest.dir : path.join(configDir, 'plugins', manifest.id || 'simple-deepseek');
-  if (path.isAbsolute(relativePlugin)) throw Error('插件目录必须位于当前笔记库内');
-  const plugin = path.resolve(vault, relativePlugin);
-  if (!inside(vault, plugin)) throw Error('插件目录超出当前笔记库');
+  let relativePlugin = manifest.dir;
+  if (typeof relativePlugin !== 'string' || !relativePlugin.trim()) {
+    const configDir = app.vault.configDir;
+    if (typeof configDir !== 'string' || !configDir.trim()) throw Error('无法确定笔记库本地路径，不能保存对话文件');
+    relativePlugin = path.join(configDir, 'plugins', manifest.id || 'simple-deepseek');
+  }
+  if (path.isAbsolute(relativePlugin) || path.win32.isAbsolute(relativePlugin)) throw Error('插件目录必须位于当前笔记库内');
+  const plugin = path.resolve(vault, relativePlugin.replace(/\\/g, '/'));
+  if (plugin === vault || !inside(vault, plugin)) throw Error('插件目录超出当前笔记库');
   return path.join(plugin, 'conversations');
 }
 class ConversationStore {
@@ -94,7 +99,9 @@ class ConversationStore {
     let stat, body;
     try { stat = await fs.lstat(file); if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096) return false; body = await fs.readFile(file, 'utf8'); }
     catch (error) { if (error.code === 'ENOENT') return true; throw error; }
-    let owner; try { owner = JSON.parse(body); } catch {}
+    let owner;
+    try { owner = JSON.parse(body); }
+    catch { owner = null; } // An incomplete lock must age out before it can be reclaimed.
     let stale = false;
     if (owner?.host === LOCK_HOST && Number.isSafeInteger(owner.pid) && owner.pid > 0 && owner.pid <= 0x7fffffff) {
       try { process.kill(owner.pid, 0); } catch (error) { stale = error.code === 'ESRCH'; }
@@ -116,7 +123,7 @@ class ConversationStore {
         if (error.code !== 'EEXIST') throw error;
         if (await this.clearStaleLock(file)) continue;
         if (Date.now() >= deadline) throw conflict('locked');
-        await new Promise(resolve => setTimeout(resolve, Math.min(25, Math.max(1, deadline - Date.now()))));
+        await delay(Math.min(25, Math.max(1, deadline - Date.now())));
       }
     }
   }
@@ -236,9 +243,20 @@ class ConversationStore {
     } catch (error) {
       let restore = !installed;
       if (installed) {
-        try { if ((await this.rawRecord(destination)).revision === digest(body)) { await fs.unlink(destination); restore = true; } } catch {}
+        try {
+          if ((await this.rawRecord(destination)).revision === digest(body)) {
+            await fs.unlink(destination);
+            restore = true;
+          }
+        } catch {
+          // Leave the destination and backup in place if ownership cannot be verified.
+          restore = false;
+        }
       }
-      if (moved && restore) { try { await installExclusive(backup, destination); await fs.unlink(backup); } catch {} }
+      if (moved && restore) {
+        try { await installExclusive(backup, destination); await fs.unlink(backup); }
+        catch { /* Leave the backup for recovery and report the original save failure. */ }
+      }
       throw error;
     } finally { await fs.unlink(temp).catch(() => {}); await release(); }
   }

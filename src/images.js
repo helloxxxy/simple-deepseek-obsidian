@@ -32,10 +32,10 @@ function abortable(task, signal) {
 }
 
 async function cropVisionImage(image, region, signal, {
-  ImageCtor = globalThis.Image,
-  BlobCtor = globalThis.Blob,
-  url = globalThis.URL,
-  document = globalThis.document
+  ImageCtor = typeof Image === 'undefined' ? undefined : Image,
+  BlobCtor = Blob,
+  url = URL,
+  document = typeof window === 'undefined' ? undefined : window.document
 } = {}) {
   const bounds = imageRegion(region);
   check(signal);

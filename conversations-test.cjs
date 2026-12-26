@@ -56,9 +56,24 @@ test('conversation files: stale backup cannot recreate a conversation after dele
 test('conversation files: plugin directory resolves inside the vault only', async () => fixture(async root => {
   const app = { vault: { adapter: { getBasePath: () => root }, configDir: '.obsidian' } }; assert.equal(resolveConversationDirectory(app, { id: 'simple-deepseek' }), path.join(root, '.obsidian', 'plugins', 'simple-deepseek', 'conversations')); assert.throws(() => resolveConversationDirectory(app, { id: 'simple-deepseek', dir: '..\\outside' }));
 }));
+test('conversation storage reads existing archives in the host plugin folder and respects a custom config folder', async () => fixture(async root => {
+  const app = { vault: { adapter: { getBasePath: () => root }, configDir: '.custom-config' } };
+  const manifest = { id: 'simple-deepseek', dir: '.custom-config/plugins/simple-deepseek' };
+  const record = item('conversation-legacyid', 'Previous version');
+  const directory = path.join(root, manifest.dir, 'conversations');
+  await fs.mkdir(directory, { recursive: true });
+  await fs.writeFile(path.join(directory, record.id + '.json'), JSON.stringify({ version: 1, ...record }));
+  assert.equal(resolveConversationDirectory(app, {id:manifest.id}), directory);
+  app.vault.configDir = '.other-config';
+  assert.equal(resolveConversationDirectory(app, manifest), directory);
+  delete app.vault.configDir;
+  assert.deepEqual((await createConversationStore(app, manifest).loadOne(record.id)).session, record.session);
+  assert.throws(() => createConversationStore(app, {id:manifest.id}));
+  assert.deepEqual(await fs.readdir(root), ['.custom-config']);
+}));
 test('conversation recycling uses the vault adapter system trash and preserves the record for restoration', async () => fixture(async root => {
   const id = 'conversation-hhhhhhhh', record = { ...item(id, 'Recover me'), name: 'My conversation' }, requests = [];
-  const app = { vault: { adapter: {
+  const app = { vault: { configDir: '.obsidian', adapter: {
     getBasePath: () => root,
     trashSystem: async relative => {
       requests.push(relative);

@@ -34,7 +34,7 @@ function sanitizeServiceDetail(value, limit = MAX_DETAIL_CHARS) {
     .replace(/\bbearer\s+["']?\s*[^\s,"'<>;}]+/gi, 'Bearer [redacted]')
     .replace(/\bsk-[a-z0-9_-]+/gi, '[redacted]')
     .replace(/\b(?:api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|token|secret)\b\s*["']?\s*[:=]\s*["']?[^\s,"'<>;&}]+/gi, '[redacted]')
-    .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ')
+    .replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, ' ')
     .replace(/\s+/g, ' ').trim();
   return truncate(safe, boundedLimit);
 }
@@ -55,7 +55,7 @@ function errorEnvelope(body) {
 }
 
 const HTTP_ERRORS = Object.freeze({
-  400: { message: '请求过大或参数不支持，请清空对话或缩小文件后重试', category: 'request', retryable: false },
+  400: { message: '请求过大或参数不支持，请减少输入或检查请求参数后重试', category: 'request', retryable: false },
   401: { message: '密钥无效或已过期', category: 'authentication', retryable: false },
   402: { message: '余额不足，请检查服务账户余额', category: 'balance', retryable: false },
   403: { message: '没有访问权限', category: 'permission', retryable: false },

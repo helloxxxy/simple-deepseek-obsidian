@@ -69,3 +69,84 @@ test('Files errors recognize the shared transport HTTP status fields', async () 
   await assert.rejects(validateFiles(messages,'key',signal(),{request:async()=>{throw Object.assign(new Error('missing'),{httpStatus:404});}}), {code:'FILE_UNAVAILABLE'});
   await assert.rejects(uploadFile(file(),'key',signal(),{request:async()=>{throw Object.assign(new Error('expired key'),{httpStatus:401});}}), {authExpired:true,authService:'deepseek'});
 });
+
+function references(ids) {
+  return [{role:'user',content:ids.map(file_id=>({type:'file',file_id}))}];
+}
+
+test('validation is bounded, deterministic, and reports every missing attachment once per send', async () => {
+  const ids = Array.from({length:12},(_,i)=>'file-'+i);
+  let pending=0, peak=0, requests=0;
+  const options = {fileChecks:new Map(),request:async url=>{
+    const id = url.split('/').pop();
+    requests++;
+    pending++;
+    peak = Math.max(peak,pending);
+    await new Promise(resolve=>setImmediate(resolve));
+    pending--;
+    if (id === ids[2]) throw Object.assign(Error('gone'),{httpStatus:410});
+    if (id === ids[1]) return json({id,deleted:true});
+    return json({id,expires_at:id === ids[9] ? 1 : 2100000000});
+  }};
+  for (let i=0;i<2;i++) await assert.rejects(
+    validateFiles(references([...ids,ids[1]]),'k',signal(),options),
+    {code:'FILE_UNAVAILABLE',fileId:ids[1],fileIds:[ids[1],ids[2],ids[9]]}
+  );
+  assert.equal(requests,ids.length);
+  assert.ok(peak>1 && peak<=4);
+  const valid = [ids[8],ids[0],ids[6]];
+  assert.deepEqual((await validateFiles(references(valid),'k',signal(),options)).map(file=>file.id),valid);
+  assert.equal(requests,ids.length);
+});
+
+test('a new empty set of checks and a different API key both require fresh validation', async () => {
+  const fileChecks = new Map();
+  const uploaded = await uploadFile(file(),'a',signal(),{fileChecks,request:async()=>json({id:'file-42'})});
+  const messages = references([uploaded.id]);
+  const requests=[];
+  const request = async (_url,opts)=>{
+    requests.push(opts.headers.Authorization);
+    return json({id:uploaded.id});
+  };
+  await validateFiles(messages,'a',signal(),{request,fileChecks});
+  assert.deepEqual(requests,[]);
+  await validateFiles(messages,'b',signal(),{request,fileChecks});
+  await validateFiles(messages,'a',signal(),{request,fileChecks:new Map()});
+  assert.deepEqual(requests,['Bearer b','Bearer a']);
+});
+
+test('recent validation is scoped to the account, bounded by expiry and never extended by cache hits',async()=>{
+  const {nextFileChecks,rememberUpload,turnChecks}=require('./src/deepseek-files');
+  const checks=new Map(),now=Date.now();
+  rememberUpload(checks,'key',{id:'file-fresh',expiresAt:now/1000+3600});
+  rememberUpload(checks,'key',{id:'file-near-expiry',expiresAt:now/1000+30});
+  const reused=nextFileChecks(checks,'key',now+30000);
+  assert.deepEqual([...turnChecks(reused,'key').keys()],['file-fresh']);
+  assert.equal(turnChecks(nextFileChecks(checks,'another',now+1000),'another').size,0);
+  assert.equal(turnChecks(nextFileChecks(reused,'key',now+61000),'key').size,0);
+});
+
+test('validation aborts other checks on service failure and leaves transient failures retryable', async () => {
+  const ids=Array.from({length:16},(_,i)=>'file-'+i);
+  const fileChecks = new Map(), error=Object.assign(Error('busy'),{httpStatus:429});
+  const started=[];
+  await assert.rejects(validateFiles(references(ids),'k',signal(),{fileChecks,request:async (url,{signal})=>{
+    started.push(signal);
+    if (url.endsWith(ids[0])) throw error;
+    return new Promise(()=>{});
+  }}),e=>e===error);
+  assert.ok(started.length<=4 && started.every(abort=>abort.aborted));
+  let retries=0;
+  const results=await validateFiles(references(ids),'k',signal(),{fileChecks,request:async url=>{
+    retries++;return json({id:url.split('/').pop()});
+  }});
+  assert.equal(retries,ids.length);
+  assert.deepEqual(results.map(file=>file.id),ids);
+});
+
+test('cancellation settles even if a validation transport ignores abort', async () => {
+  const controller=new AbortController();
+  const waiting=validateFiles(references(['file-1','file-2']),'k',controller.signal,{request:async()=>new Promise(()=>{})});
+  controller.abort();
+  await assert.rejects(waiting,{name:'AbortError'});
+});

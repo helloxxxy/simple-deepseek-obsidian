@@ -41,3 +41,149 @@ test('secure store: Unix directory permissions are owner-only and unexpected own
  const modes=[];await protectDirectory('/test-directory','linux',{chmod:async(p,mode)=>modes.push(mode)});assert.deepEqual(modes,[0o700]);
  const store=new KeyStore({safeStorage:cryptoBackend(),platform:'linux',uid:123,userData:__dirname,vaultPath:__dirname,io:{mkdir:async()=>{},lstat:async()=>({isDirectory:()=>true,isSymbolicLink:()=>false,uid:456})},secureDirectory:()=>assert.fail('do not modify another owner directory')});await assert.rejects(store.load());
 });
+
+function asyncBackend(legacy = cryptoBackend()) {
+  const safe = {
+    getSelectedStorageBackend: legacy.getSelectedStorageBackend,
+    async isAsyncEncryptionAvailable() { assert.equal(this,safe); return true; },
+    async encryptStringAsync(text) { assert.equal(this,safe); return legacy.encryptString(text); },
+    async decryptStringAsync(bytes) {
+      assert.equal(this,safe);
+      return {result:legacy.decryptString(bytes), shouldReEncrypt:false};
+    }
+  };
+  return safe;
+}
+
+test('secure store: async-only bridge reads an existing v1 record and rotates it on the next save',async()=>fixture(async dir=>{
+  const options={userData:dir,vaultPath:dir,secureDirectory:async()=>{}};
+  const legacy=cryptoBackend();
+  const oldStore=new KeyStore({...options,safeStorage:legacy});
+  await oldStore.save({deepseek:'fake-a',mineru:'fake-b',libraryPath:'example/path'});
+  const original=await fs.readFile(oldStore.file,'utf8');
+  const safe=asyncBackend(legacy);
+  const decrypt=safe.decryptStringAsync;
+  safe.decryptStringAsync=async bytes=>({...await decrypt.call(safe,bytes),shouldReEncrypt:true});
+  const store=new KeyStore({...options,safeStorage:safe});
+  const restored=await store.load();
+  assert.equal(restored.deepseek,'fake-a');
+  assert.equal(restored.mineru,'fake-b');
+  assert.equal(restored.libraryPath,'example/path');
+  assert.equal(await fs.readFile(store.file,'utf8'),original);
+  safe.decryptStringAsync=decrypt;
+  await store.save(restored);
+  const rotated=await fs.readFile(store.file,'utf8');
+  assert.notEqual(rotated,original);
+  assert.equal(JSON.parse(rotated).version,1);
+  assert.doesNotMatch(rotated,/fake-a|fake-b|example\/path/);
+  assert.deepEqual(await new KeyStore({...options,safeStorage:safe}).load(),restored);
+}));
+
+test('secure store: incomplete async bridges use a complete legacy backend, incomplete pairs fail closed',async()=>fixture(async dir=>{
+  const options={userData:dir,vaultPath:dir,secureDirectory:async()=>{}};
+  for (const missing of ['isAsyncEncryptionAvailable','encryptStringAsync','decryptStringAsync']) {
+    const safe={...cryptoBackend(),...asyncBackend()};
+    delete safe[missing];
+    const store=new KeyStore({...options,safeStorage:safe});
+    assert.equal(store.useAsync,false);
+    await store.save({deepseek:'sample',mineru:''});
+    assert.equal((await store.load()).deepseek,'sample');
+    delete safe.encryptString;
+    await assert.rejects(new KeyStore({...options,safeStorage:safe}).load(),/unavailable/);
+  }
+}));
+
+test('secure store: unavailable, rejecting or malformed async checks never fall back to sync or access files',async()=>{
+  for (const status of [false,undefined,'true',new Error('backend offline')]) {
+    const safe=asyncBackend();
+    let syncCalls=0, fileAccess=0;
+    safe.isAsyncEncryptionAvailable=async()=>{if(status instanceof Error)throw status;return status;};
+    safe.isEncryptionAvailable=()=>{syncCalls++;return true;};
+    safe.encryptString=safe.decryptString=()=>{syncCalls++;};
+    const store=new KeyStore({safeStorage:safe,userData:__dirname,vaultPath:__dirname,io:{mkdir:async()=>{fileAccess++;}}});
+    await assert.rejects(store.load(),/unavailable/);
+    await assert.rejects(store.save({deepseek:'sample',mineru:''}),/unavailable/);
+    assert.equal(fileAccess,0);
+    assert.equal(syncCalls,0);
+  }
+});
+
+test('secure store: Linux also requires a known secure backend with the async API',async()=>{
+  const safe=asyncBackend();
+  const store=new KeyStore({safeStorage:safe,platform:'linux',userData:__dirname,vaultPath:__dirname,
+    io:{mkdir:()=>assert.fail('no filesystem access')}});
+  for (const backend of ['gnome_libsecret','kwallet','kwallet5','kwallet6']) {
+    safe.getSelectedStorageBackend=()=>backend;
+    assert.equal(await store.supported(),true);
+  }
+  for (const backend of ['basic_text','unknown','unverified',null]) {
+    safe.getSelectedStorageBackend=()=>backend;
+    await assert.rejects(store.save({deepseek:'sample',mineru:''}),/unavailable/);
+  }
+  delete safe.getSelectedStorageBackend;
+  await assert.rejects(store.load(),/unavailable/);
+});
+
+test('secure store: failed async operations and plaintext or invalid provider responses preserve the ciphertext',async()=>fixture(async dir=>{
+  const safe=asyncBackend();
+  let syncCalls=0;
+  safe.isEncryptionAvailable=()=>{syncCalls++;return true;};
+  safe.encryptString=safe.decryptString=()=>{syncCalls++;};
+  const options={safeStorage:safe,userData:dir,vaultPath:dir,secureDirectory:async()=>{}};
+  const store=new KeyStore(options);
+  const {encryptStringAsync,decryptStringAsync}=safe;
+  await store.save({deepseek:'existing',mineru:''});
+  const original=await fs.readFile(store.file,'utf8');
+  const offline=async()=>{throw Error('temporary backend failure');};
+  for (const overrides of [
+    {encryptStringAsync:offline},
+    {encryptStringAsync:async text=>Buffer.from(text),decryptStringAsync:async bytes=>({result:bytes.toString()})},
+    {encryptStringAsync:async()=>Buffer.alloc(0)},
+    {decryptStringAsync:offline},
+    {decryptStringAsync:async()=>({result:'wrong'})},
+    {decryptStringAsync:async bytes=>({...await decryptStringAsync.call(safe,bytes),isTemporarilyUnavailable:true})},
+    {decryptStringAsync:async()=>({})}
+  ]) {
+    Object.assign(safe,{encryptStringAsync,decryptStringAsync},overrides);
+    await assert.rejects(store.save({deepseek:'replacement',mineru:''}));
+    assert.equal(await fs.readFile(store.file,'utf8'),original);
+    assert.equal((await fs.readdir(store.directory)).length,1);
+  }
+  safe.decryptStringAsync=offline;
+  await assert.rejects(store.load(),/temporary backend failure/);
+  safe.decryptStringAsync=decryptStringAsync;
+  assert.equal((await store.load()).deepseek,'existing');
+  assert.equal(syncCalls,0);
+}));
+
+test('secure store: overlapping async saves preserve invocation order and snapshots across failures and clearing',async()=>fixture(async dir=>{
+  const safe=asyncBackend(),encrypt=safe.encryptStringAsync;
+  const options={safeStorage:safe,userData:dir,vaultPath:dir,secureDirectory:async()=>{}};
+  const store=new KeyStore(options);
+  const initial={deepseek:'original',mineru:''};
+  await store.save(initial);
+  const observed=[];
+  let release;
+  const gate=new Promise(resolve=>{release=resolve;});
+  safe.encryptStringAsync=async function(text) {
+    const value=JSON.parse(text).deepseek;
+    observed.push(value);
+    if(value==='first')await gate;
+    if(value==='reject')throw Error('failed save');
+    return encrypt.call(this,text);
+  };
+  const first=store.save({deepseek:'first',mineru:''});
+  const failed=assert.rejects(store.save({deepseek:'reject',mineru:''}),/failed save/);
+  const restorePrevious=store.save(initial);
+  initial.deepseek='later mutation';
+  const load=store.load();
+  await new Promise(setImmediate);
+  assert.deepEqual(observed,['first']);
+  release();
+  await Promise.all([first,failed,restorePrevious]);
+  assert.equal((await load).deepseek,'original');
+  assert.deepEqual(observed,['first','reject','original']);
+  await Promise.all([store.save({deepseek:'last',mineru:''}),store.save({deepseek:'',mineru:''})]);
+  assert.equal((await store.load()).deepseek,'');
+  assert.deepEqual(await fs.readdir(store.directory),[]);
+}));

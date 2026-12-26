@@ -8,6 +8,111 @@ const fixture = () => ({ nbformat: 4, nbformat_minor: 5, metadata: { kernelspec:
 ] });
 const begin = (buffer, source = 'value = ', extra = {}) => ({ baseHash: buffer.currentHash, operations: [{ type: 'source_chunk', chunkId: 'rewrite', part: 0, source, operation: { type: 'set_source', cellId: 'first', sourceHash: hash('before = 1\nprint(before)') }, ...extra }], done: false });
 
+function independentEdits(baseHash) {
+  return [
+    {baseHash,done:true,operations:[{type:'replace_text',cellId:'first',index:0,oldText:'before = 1',newText:'before = 2'}]},
+    {baseHash,done:true,operations:[{type:'set_source',cellId:'second',index:1,source:'# Changed'}]}
+  ];
+}
+
+test('sibling edits commit once, preserve order, and replay as one durable revision',()=>{
+  for (const flags of [[true,true],[false,true],[false,false]]) {
+    const original=fixture(), buffer=new NotebookEditBuffer(original);
+    const edits=independentEdits(buffer.currentHash);
+    edits.forEach((edit,index)=>{ edit.done=flags[index]; });
+    const receipts=buffer.stageBatch(edits);
+    assert.equal(receipts.length,2);
+    for (const receipt of receipts) assert.deepEqual(receipt,buffer.status());
+    assert.equal(buffer.revision,1);
+    assert.equal(buffer.done,flags[1]);
+    assert.equal(buffer.read().cells[0].source,'before = 2\nprint(before)');
+    assert.equal(buffer.read().cells[1].source,'# Changed');
+    assert.deepEqual(original,fixture());
+    const checkpoint=buffer.exportState();
+    const restored=NotebookEditBuffer.restore(checkpoint);
+    for (const receipt of restored.stageBatch(edits)) assert.equal(receipt.replayed,true);
+    assert.deepEqual(restored.exportState(),checkpoint);
+    if (!restored.done) {
+      assert.throws(()=>restored.result(),/尚未完成/);
+      restored.stage({baseHash:restored.currentHash,operations:[{type:'delete_cell',cellId:'first'}],done:true});
+      assert.ok(restored.stageBatch(edits).every(receipt=>receipt.replayed));
+    }
+    assert.deepEqual(restored.result().operations.slice(0,2).map(op=>op.cellId),['first','second']);
+    const applied=validatePatch(original,restored.result()).notebook;
+    assert.deepEqual(applied.cells,restored.read().cells);
+    assert.deepEqual(applied.metadata,original.metadata);
+  }
+});
+
+test('a bad sibling cannot finalize an earlier edit or change the last accepted checkpoint',()=>{
+  for(const modify of [
+    edits=>{edits[1].operations[0].sourceHash=hash('obsolete');},
+    edits=>{edits[1].operations[0]={type:'replace_text',cellId:'second',oldText:'absent',newText:'replacement'};},
+    edits=>{edits[1].baseHash=hash('stale');},
+    edits=>{edits.forEach(edit=>{edit.baseHash=hash('stale');});},
+    edits=>{edits[1].done=false;},
+    edits=>{delete edits[1].done;},
+    edits=>{edits[1].operations[0].index=0;},
+    edits=>{delete edits[1].operations[0].cellId;},
+    edits=>{edits[1].operations[0]={type:'set_source',cellId:'first',source:'different'};},
+    edits=>{edits[1].operations[0]={type:'delete_cell',cellId:'second'};},
+    edits=>{edits[1].operations[0]={type:'insert_cell',cellType:'code',source:'2'};},
+    edits=>{edits[1].operations[0]={type:'source_chunk',chunkId:'long',part:0,operation:{type:'set_source',cellId:'second'},source:'partial'};},
+    edits=>{edits[1].operations=null;}
+  ]) {
+    const buffer=new NotebookEditBuffer(fixture());
+    buffer.stage({baseHash:buffer.currentHash,operations:[{type:'set_source',cellId:'second',source:'earlier accepted note'}],done:false});
+    const checkpoint=buffer.exportState(), original=buffer.read(), status=buffer.status(), edits=independentEdits(buffer.currentHash);
+    modify(edits);
+    assert.throws(()=>buffer.stageBatch(edits),error=>{
+      assert.equal(error.code,'NOTEBOOK_BATCH_CONFLICT');
+      assert.deepEqual(error.status,status);
+      assert.equal(error.executed,false);
+      assert.equal(error.applied,false);
+      assert.match(error.message,/currentHash/);
+      return true;
+    });
+    assert.deepEqual(buffer.exportState(),checkpoint);
+    assert.deepEqual(buffer.read(),original);
+    assert.throws(()=>buffer.result(),/尚未完成/);
+    assert.ok(buffer.stageBatch(independentEdits(buffer.currentHash)).every(receipt=>receipt.done));
+  }
+});
+
+test('parallel staging requires actual unique cell IDs and leaves pending chunks intact',()=>{
+  for (const id of ['second',undefined]) {
+    const original=fixture();original.cells[0].id=id;
+    const buffer=new NotebookEditBuffer(original),edits=independentEdits(buffer.currentHash);
+    edits[0].operations[0].cellId=id || 'index-0';
+    assert.throws(()=>buffer.stageBatch(edits),error=>error.code==='NOTEBOOK_BATCH_CONFLICT');
+    assert.equal(buffer.revision,0);assert.equal(buffer.done,false);
+  }
+  const buffer=new NotebookEditBuffer(fixture());
+  const [receipt]=buffer.stageBatch([begin(buffer)]);
+  assert.equal(receipt.nextPart,1);
+  const checkpoint=buffer.exportState();
+  assert.throws(()=>buffer.stageBatch(independentEdits(buffer.currentHash)),error=>error.code==='NOTEBOOK_BATCH_CONFLICT');
+  assert.deepEqual(buffer.exportState(),checkpoint);
+  const [final]=buffer.stageBatch([{baseHash:buffer.currentHash,operations:[{type:'source_chunk',chunkId:'rewrite',part:1,final:true,source:'42'}],done:true}]);
+  assert.ok(final.done);assert.equal(buffer.read().cells[0].source,'value = 42');
+});
+
+test('stale same-base sibling hashes identify a staging mismatch and return its current receipt',()=>{
+  const buffer=new NotebookEditBuffer(fixture());
+  const edits=independentEdits(buffer.currentHash);
+  buffer.stage({baseHash:buffer.currentHash,operations:[{type:'set_source',cellId:'second',source:'updated'}],done:false});
+  const current=buffer.status();
+  assert.throws(()=>buffer.stageBatch(edits),error=>{
+    assert.equal(error.code,'NOTEBOOK_BATCH_CONFLICT');
+    assert.equal(error.cause.code,'STALE_STAGING_HASH');
+    assert.deepEqual(error.status,current);
+    assert.deepEqual(error.cause.status,current);
+    return true;
+  });
+  assert.equal(buffer.done,false);
+  assert.deepEqual(buffer.status(),current);
+});
+
 test('existing cell source can be rewritten in an open-ended acknowledged chunk task', () => {
   const original = fixture(), buffer = new NotebookEditBuffer(original);
   const first = buffer.stage(begin(buffer));

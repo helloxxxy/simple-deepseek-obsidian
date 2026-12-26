@@ -13,7 +13,8 @@ function buildSystemPrompt({ nativeWeb = false, webEnabled = true, notebookMode 
   if (notebookMode && !notebookEnabled) parts.push('Notebook access is unavailable in this turn. Answer in chat without claiming to read or change the notebook.');
   parts.push(webEnabled || notebookEnabled || imagesEnabled ? NATIVE_TOOLS_PROMPT : 'No tools are available in this request.');
   parts.push(webEnabled ? (nativeWeb ? WEB_PROMPT.replace('Use search_web to find current web information and fetch_page to read a specific page when needed.', 'Use the available web tools when current information or page contents are needed.') : WEB_PROMPT) : NO_WEB_PROMPT);
-  if (notebookEnabled) parts.push(NOTEBOOK_DELTA_PROMPT, NOTEBOOK_EDITS_PROMPT);
+  if (notebookEnabled) parts.push(NOTEBOOK_DELTA_PROMPT, NOTEBOOK_EDITS_PROMPT,
+    'Use at most one stage_notebook_edits call per assistant response. Group independent edits in its operations array. Wait for the returned currentHash before sending another batch. If a batch is rejected, correct all rejected edits together using the returned task state.');
   if (imagesEnabled) parts.push(IMAGE_PROMPT);
   return parts.join('\n\n');
 }
